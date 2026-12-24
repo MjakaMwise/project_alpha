@@ -11,6 +11,7 @@ key.properties
 .env
 .env.*
 !.env.example
+/backups/
 /supabase/.temp/
 
 

@@ -1,0 +1,9 @@
+# Only what the Dockerfile copies.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!assets
+!*.html
+!*.css
+!*.js
