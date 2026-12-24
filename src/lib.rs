@@ -22,6 +22,7 @@ use visitor::Visitor;
 mod database;
 mod admin;
 mod auth;
+mod checkout;
 mod limits;
 mod orders;
 mod store;
@@ -44,6 +45,9 @@ struct Product {
     // Image path or URL. Products without one use assets/<id>.webp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image: Option<String>,
+    // How many are left to sell. None means that this product is not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stock: Option<u32>,
     // Name of the shop selling it, filled in for the shopper catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shop: Option<String>,
@@ -60,7 +64,7 @@ struct Shopper {
 struct Order {
     id: String,
     product_id: String,
-    amount: u32,
+    amount: i64,
     // Whole-cart orders list every line here. Older single-product orders leave it empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     items: Vec<OrderItem>,
@@ -91,19 +95,7 @@ enum Interaction {
         product_id: String,
         saved: bool,
     },
-    DemoOrder {
-        product_id: String,
-        order_id: String,
-        // Checkout details for order tracking. Older clients leave them out.
-        #[serde(default)]
-        delivery: Option<orders::Delivery>,
-    },
-    CartOrder {
-        items: Vec<OrderItem>,
-        order_id: String,
-        #[serde(default)]
-        delivery: Option<orders::Delivery>,
-    },
+    CartOrder(checkout::Checkout),
 }
 
 impl App {
@@ -217,86 +209,27 @@ fn catalog_view(catalog: &[Product], shopper: &Shopper) -> Value {
     })
 }
 
-fn product<'a>(catalog: &'a [Product], id: &str) -> Result<&'a Product, ApiError> {
-    catalog
-        .iter()
-        .find(|product| product.id == id)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Product unavailable."))
-}
-
-fn apply(app: &[Product], shopper: &mut Shopper, interaction: Interaction) -> Result<(), ApiError> {
+/// Remembers what a shopper looked at or saved.
+fn apply(catalog: &[Product], shopper: &mut Shopper, interaction: Interaction) -> Result<(), ApiError> {
+    let known = |id: &str| match catalog.iter().any(|product| product.id == id) {
+        true => Ok(()),
+        false => Err(error(StatusCode::NOT_FOUND, "Product unavailable.")),
+    };
     match interaction {
         Interaction::Preview { product_id } => {
-            product(app, &product_id)?;
+            known(&product_id)?;
             let previews = shopper.previews.entry(product_id).or_default();
             *previews = (*previews + 1).min(3);
         }
-        Interaction::Save { product_id, saved } => {
-            product(app, &product_id)?;
-            if saved {
-                shopper.saved.insert(product_id);
-            } else {
-                shopper.saved.remove(&product_id);
-            }
+        Interaction::Save { product_id, saved: true } => {
+            known(&product_id)?;
+            shopper.saved.insert(product_id);
         }
-        Interaction::DemoOrder {
-            product_id,
-            order_id,
-            ..
-        } => {
-            let price = product(app, &product_id)?.price;
-            if !valid_id(&order_id) {
-                return Err(error(StatusCode::BAD_REQUEST, "Invalid order reference."));
-            }
-            if let Some(existing) = shopper.orders.iter().find(|order| order.id == order_id) {
-                if existing.product_id != product_id || !existing.items.is_empty() {
-                    return Err(error(StatusCode::CONFLICT, "Order reference already used."));
-                }
-            } else {
-                shopper.orders.push(Order {
-                    id: order_id,
-                    product_id,
-                    amount: price,
-                    items: Vec::new(),
-                });
-            }
+        // A product that is no longer sold can still be taken off the list.
+        Interaction::Save { product_id, saved: false } => {
+            shopper.saved.remove(&product_id);
         }
-        Interaction::CartOrder { items, order_id, .. } => {
-            if !valid_id(&order_id) {
-                return Err(error(StatusCode::BAD_REQUEST, "Invalid order reference."));
-            }
-            if items.is_empty() || items.len() > 20 {
-                return Err(error(StatusCode::BAD_REQUEST, "Your cart is empty."));
-            }
-            // Merge repeated lines so the same cart always produces the same order.
-            let mut merged: Vec<OrderItem> = Vec::new();
-            for item in items {
-                if !(1..=99).contains(&item.quantity) {
-                    return Err(error(StatusCode::BAD_REQUEST, "Invalid quantity."));
-                }
-                product(app, &item.product_id)?;
-                match merged.iter_mut().find(|line| line.product_id == item.product_id) {
-                    Some(line) => line.quantity += item.quantity,
-                    None => merged.push(item),
-                }
-            }
-            if let Some(existing) = shopper.orders.iter().find(|order| order.id == order_id) {
-                if existing.items != merged {
-                    return Err(error(StatusCode::CONFLICT, "Order reference already used."));
-                }
-            } else {
-                let mut amount = 0;
-                for line in &merged {
-                    amount += product(app, &line.product_id)?.price * line.quantity;
-                }
-                shopper.orders.push(Order {
-                    id: order_id,
-                    product_id: merged[0].product_id.clone(),
-                    amount,
-                    items: merged,
-                });
-            }
-        }
+        Interaction::CartOrder(_) => {}
     }
     Ok(())
 }
@@ -315,39 +248,43 @@ async fn record(
     origin: limits::Origin,
     Json(interaction): Json<Interaction>,
 ) -> Result<Response, ApiError> {
-    if !matches!(interaction, Interaction::Preview { .. } | Interaction::Save { .. }) {
+    if matches!(interaction, Interaction::CartOrder(_)) {
         app.limits.attempt(origin.rule("orders", 40).as_slice())?;
     }
     let mut db = app.conn()?;
     let conn = db.transaction().map_err(auth::db_error)?;
     let visitor = Visitor::of(&app, &conn, &headers)?;
-    let products = store::active_products(&conn).map_err(auth::db_error)?;
     // Two requests from one shopper must not overwrite each other's changes.
     conn.take_turns(&visitor.key).map_err(auth::db_error)?;
-    // Checkout details are checked before anything is saved.
-    let checkout = match &interaction {
-        Interaction::DemoOrder { order_id, delivery, .. } | Interaction::CartOrder { order_id, delivery, .. } => Some((
-            order_id.clone(),
-            match delivery {
-                Some(details) => details.validated()?,
-                None => orders::Delivery::default(),
-            },
-        )),
-        _ => None,
-    };
-    // Changes are only written once the whole interaction is valid.
     let mut shopper = store::load_shopper(&conn, &visitor.key).map_err(auth::db_error)?;
-    apply(&products, &mut shopper, interaction)?;
-    let saved = store::save_shopper(&conn, &visitor.key, &shopper).and_then(|()| match &checkout {
-        Some((order_ref, delivery)) => orders::record_checkout(&conn, &visitor, &shopper, order_ref, delivery),
-        None => Ok(()),
-    });
-    saved.map_err(|cause| {
-        eprintln!("Could not persist shopper history: {cause}");
-        error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save your activity. Try again.")
-    })?;
+    let mut extra = None;
+    let products = match interaction {
+        Interaction::CartOrder(checkout) => {
+            match checkout::place(&conn, &visitor, checkout)? {
+                checkout::Outcome::Practice(cart) => extra = Some(("practice", cart)),
+                checkout::Outcome::Placed(ids, order) => {
+                    extra = Some(("placed", json!(orders::read(&conn, &ids, orders::Reader::Customer)?)));
+                    if !shopper.orders.iter().any(|known| known.id == order.id) {
+                        shopper.orders.push(order);
+                    }
+                }
+            }
+            // Read after the order, so the numbers in stock are the ones that are left.
+            store::active_products(&conn).map_err(auth::db_error)?
+        }
+        other => {
+            let products = store::active_products(&conn).map_err(auth::db_error)?;
+            apply(&products, &mut shopper, other)?;
+            products
+        }
+    };
+    store::save_shopper(&conn, &visitor.key, &shopper).map_err(auth::db_error)?;
     conn.commit().map_err(auth::db_error)?;
-    Ok(visitor.answer(catalog_view(&products, &shopper)))
+    let mut view = catalog_view(&products, &shopper);
+    if let Some((name, value)) = extra {
+        view[name] = value;
+    }
+    Ok(visitor.answer(view))
 }
 
 /// What a server needs to know before it starts.
@@ -413,13 +350,17 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         .route("/api/auth/me", get(auth::me))
         .route("/api/admin/shops", get(admin::list_shops).post(admin::create_shop))
         .route("/api/admin/shops/{id}", put(admin::update_shop).delete(admin::delete_shop))
+        .route("/api/admin/shops/{id}/payment", put(admin::update_payment))
         .route("/api/admin/shops/{id}/products", get(admin::list_products).post(admin::create_product))
         .route("/api/admin/products/{id}", put(admin::update_product).delete(admin::delete_product))
         .route("/api/orders/mine", get(orders::mine))
+        .route("/api/orders/quote", post(checkout::quote))
         .route("/api/orders/lookup", post(orders::lookup))
         .route("/api/orders/{number}/cancel", post(orders::cancel))
+        .route("/api/orders/{number}/payment", post(orders::submit_code))
         .route("/api/admin/orders", get(orders::admin_list))
         .route("/api/admin/orders/{id}", get(orders::admin_get).put(orders::admin_update))
+        .route("/api/admin/orders/{id}/payment", put(orders::admin_payment))
         .route("/api/admin/users", get(admin::list_users))
         .route("/api/admin/users/{id}", put(admin::update_user))
         .route("/api/admin/uploads", post(admin::upload).layer(DefaultBodyLimit::max(MAX_BODY)))

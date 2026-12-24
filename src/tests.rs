@@ -68,56 +68,13 @@ fn unsaving_removes_the_product() {
 }
 
 #[test]
-fn repeating_an_order_reference_is_idempotent_for_the_same_product() {
+fn what_was_bought_counts_more_than_what_was_looked_at() {
     let app = test_app();
     let mut shopper = Shopper::default();
-    let order = json!({"kind": "demo_order", "product_id": "tulips", "order_id": "order-0001-aaaa"});
-    apply(&app, &mut shopper, interaction(order.clone())).ok().expect("first");
-    apply(&app, &mut shopper, interaction(order)).ok().expect("repeat");
-    assert_eq!(shopper.orders.len(), 1);
-}
-
-#[test]
-fn an_order_reference_cannot_be_reused_for_another_product() {
-    let app = test_app();
-    let mut shopper = Shopper::default();
-    apply(&app, &mut shopper, interaction(json!({"kind": "demo_order", "product_id": "tulips", "order_id": "order-0001-aaaa"}))).ok().expect("first");
-    let clash = apply(&app, &mut shopper, interaction(json!({"kind": "demo_order", "product_id": "fern", "order_id": "order-0001-aaaa"})));
-    assert_eq!(clash.err().expect("conflict").0, StatusCode::CONFLICT);
-    assert_eq!(shopper.orders.len(), 1);
-}
-
-#[test]
-fn cart_order_totals_every_line() {
-    let app = test_app();
-    let mut shopper = Shopper::default();
-    let order = json!({"kind": "cart_order", "order_id": "order-0002-bbbb", "items": [
-        {"product_id": "orchid", "quantity": 1},
-        {"product_id": "calla", "quantity": 2},
-        {"product_id": "orchid", "quantity": 1}
-    ]});
-    apply(&app, &mut shopper, interaction(order)).ok().expect("cart order");
-    assert_eq!(shopper.orders.len(), 1);
-    assert_eq!(shopper.orders[0].amount, 4200 * 2 + 3600 * 2);
-    assert_eq!(shopper.orders[0].items.len(), 2);
-}
-
-#[test]
-fn cart_order_rejects_empty_unknown_and_bad_quantities() {
-    let app = test_app();
-    let mut shopper = Shopper::default();
-    for items in [json!([]), json!([{"product_id": "nope", "quantity": 1}]), json!([{"product_id": "fern", "quantity": 0}])] {
-        let result = apply(&app, &mut shopper, interaction(json!({"kind": "cart_order", "order_id": "order-0003-cccc", "items": items})));
-        assert!(result.is_err());
+    for product_id in ["tulips", "tulips", "tulips"] {
+        apply(&app, &mut shopper, interaction(json!({"kind": "preview", "product_id": product_id}))).ok().expect("preview");
     }
-    assert!(shopper.orders.is_empty());
-}
-
-#[test]
-fn cart_order_purchases_outweigh_previews() {
-    let app = test_app();
-    let mut shopper = Shopper::default();
-    apply(&app, &mut shopper, interaction(json!({"kind": "cart_order", "order_id": "order-0004-dddd", "items": [{"product_id": "fern", "quantity": 1}]}))).ok().expect("order");
+    shopper.orders.push(serde_json::from_value(json!({"id": "x", "product_id": "fern", "amount": 2800, "items": [{"product_id": "fern", "quantity": 1}]})).unwrap());
     assert_eq!(ids(&catalog_view(&app, &shopper))[0], "fern");
 }
 
@@ -188,6 +145,15 @@ fn server(name: &str) -> Server {
 
 /// Makes a fresh database with the migrations of this repository in it and returns its address.
 fn postgres_database(url: &str, name: &str) -> String {
+    let url = fresh_postgres(url, name);
+    let fresh = Database::postgres(&url).expect("PostgreSQL");
+    for migration in migrations() {
+        fresh.get().expect("connection").execute_batch(&migration).expect("migration");
+    }
+    url
+}
+
+fn fresh_postgres(url: &str, name: &str) -> String {
     let (address, options) = url.split_once('?').map_or((url, String::new()), |(a, o)| (a, format!("?{o}")));
     let (server, _) = address.rsplit_once('/').expect("a PostgreSQL address with a database name");
     let database = format!("customize_test_{}", name.replace('-', "_"));
@@ -195,12 +161,7 @@ fn postgres_database(url: &str, name: &str) -> String {
     let conn = main.get().expect("connection");
     conn.execute_batch(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).expect("drop");
     conn.execute_batch(&format!("CREATE DATABASE {database}")).expect("create");
-    let url = format!("{server}/{database}{options}");
-    let fresh = Database::postgres(&url).expect("PostgreSQL");
-    for migration in migrations() {
-        fresh.get().expect("connection").execute_batch(&migration).expect("migration");
-    }
-    url
+    format!("{server}/{database}{options}")
 }
 
 fn migrations() -> Vec<String> {
@@ -261,6 +222,17 @@ impl Browser {
         (status, body)
     }
 
+    async fn admin(server: &Server) -> Browser {
+        let mut admin = Browser::new(server);
+        admin.log_in("admin@example.com", "admin-password").await;
+        admin
+    }
+
+    async fn log_in(&mut self, email: &str, password: &str) {
+        let (status, body) = self.post("/api/auth/login", json!({"email": email, "password": password})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     async fn get(&mut self, path: &str) -> Value {
         let (status, body) = self.send("GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
@@ -271,22 +243,55 @@ impl Browser {
         self.send("POST", path, Some(body)).await
     }
 
+    /// Changes something that must work.
+    async fn put(&mut self, path: &str, body: Value) -> Value {
+        let (status, body) = self.send("PUT", path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    }
+
     async fn sign_up(&mut self, email: &str) {
         let (status, body) = self.post("/api/auth/signup", json!({"name": "Amani", "email": email, "password": "green-leaves"})).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 
     async fn place(&mut self, order_ref: &str) -> (StatusCode, Value) {
-        self.post("/api/activity", json!({
-            "kind": "cart_order", "order_id": order_ref,
-            "items": [{"product_id": "orchid", "quantity": 2}, {"product_id": "fern", "quantity": 1}],
-            "delivery": delivery()
-        })).await
+        self.order(order_ref, &[("orchid", 2), ("fern", 1)], json!({})).await
+    }
+
+    /// Checks out these products. `more` adds to the request or replaces parts of it.
+    async fn order(&mut self, order_ref: &str, items: &[(&str, u32)], more: Value) -> (StatusCode, Value) {
+        let items: Vec<Value> = items.iter().map(|(id, quantity)| json!({"product_id": id, "quantity": quantity})).collect();
+        let mut body = json!({"kind": "cart_order", "order_id": order_ref, "items": items, "delivery": delivery()});
+        for (name, value) in more.as_object().expect("object") {
+            body[name] = value.clone();
+        }
+        self.post("/api/activity", body).await
     }
 
     async fn orders(&mut self) -> Vec<Value> {
         self.get("/api/orders/mine").await["orders"].as_array().expect("orders").clone()
     }
+}
+
+/// How many are left of a product, straight from the data.
+fn stock(server: &Server, product: &str) -> Option<i64> {
+    server.database().get().unwrap().query_row("SELECT stock FROM products WHERE id = ?1", [product], |r| r.get(0)).unwrap()
+}
+
+fn set_stock(server: &Server, product: &str, stock: i64) {
+    use crate::database::params;
+    assert_eq!(server.database().get().unwrap().execute("UPDATE products SET stock = ?1 WHERE id = ?2", params![stock, product]).unwrap(), 1);
+}
+
+/// A second shop with one product, kentia_palm at KSh 5,400. Returns the shop's id.
+async fn second_shop(admin: &mut Browser, owner: Option<i64>) -> i64 {
+    let (status, shop) = admin.post("/api/admin/shops", json!({"name": "Nairobi Greens", "owner_id": owner})).await;
+    assert_eq!(status, StatusCode::CREATED, "{shop}");
+    let id = shop["id"].as_i64().unwrap();
+    let (status, product) = admin.post(&format!("/api/admin/shops/{id}/products"), json!({"name": "Kentia Palm", "type": "Plants", "price": 5400, "height_cm": 80})).await;
+    assert_eq!((status, product["id"].as_str()), (StatusCode::CREATED, Some("kentia_palm")), "{product}");
+    id
 }
 
 fn delivery() -> Value {

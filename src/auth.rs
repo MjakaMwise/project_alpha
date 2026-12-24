@@ -148,11 +148,40 @@ pub fn session_user(conn: &Connection, headers: &HeaderMap) -> Result<Option<Use
     .map_err(db_error)
 }
 
-pub fn require_admin(conn: &Connection, headers: &HeaderMap) -> Result<User, ApiError> {
+/// Someone who works for a shop: an admin for every shop, a shop owner for their own ones.
+pub struct Staff {
+    user: User,
+}
+
+impl Staff {
+    /// The account whose shops these are, or None for an admin.
+    pub fn only(&self) -> Option<i64> {
+        (self.user.role != "admin").then_some(self.user.id)
+    }
+
+    pub fn id(&self) -> i64 {
+        self.user.id
+    }
+
+    /// How this person appears in the history of an order.
+    pub fn actor(&self) -> String {
+        format!("{}:{}", if self.only().is_some() { "shop" } else { "admin" }, self.user.email)
+    }
+}
+
+pub fn require_staff(conn: &Connection, headers: &HeaderMap) -> Result<Staff, ApiError> {
     match session_user(conn, headers)? {
         None => Err(error(StatusCode::UNAUTHORIZED, "Please log in.")),
-        Some(user) if user.role != "admin" => Err(error(StatusCode::FORBIDDEN, "Only admins can do this.")),
-        Some(user) => Ok(user),
+        Some(user) if user.role == "admin" || user.role == "shop_owner" => Ok(Staff { user }),
+        Some(_) => Err(error(StatusCode::FORBIDDEN, "Only shop owners and admins can do this.")),
+    }
+}
+
+pub fn require_admin(conn: &Connection, headers: &HeaderMap) -> Result<Staff, ApiError> {
+    match session_user(conn, headers)? {
+        None => Err(error(StatusCode::UNAUTHORIZED, "Please log in.")),
+        Some(user) if user.role == "admin" => Ok(Staff { user }),
+        Some(_) => Err(error(StatusCode::FORBIDDEN, "Only admins can do this.")),
     }
 }
 

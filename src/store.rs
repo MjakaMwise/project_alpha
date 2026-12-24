@@ -13,7 +13,7 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-const SCHEMA: &str = "
+pub const SCHEMA: &str = "
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -91,6 +91,68 @@ CREATE TABLE IF NOT EXISTS order_events (
 );
 ";
 
+/// Stock, one order per shop, payment, and password reset links. PostgreSQL gets the same changes,
+/// with an explanation, from supabase/migrations/202612240001_shop_orders.sql.
+const SHOP_ORDERS: &str = "
+ALTER TABLE products ADD COLUMN stock INTEGER CHECK (stock >= 0);
+ALTER TABLE shops ADD COLUMN mpesa_kind TEXT NOT NULL DEFAULT '' CHECK (mpesa_kind IN ('', 'till', 'paybill'));
+ALTER TABLE shops ADD COLUMN mpesa_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE shops ADD COLUMN mpesa_account TEXT NOT NULL DEFAULT '';
+ALTER TABLE shops ADD COLUMN mpesa_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE shops ADD COLUMN pay_on_delivery INTEGER NOT NULL DEFAULT 1 CHECK (pay_on_delivery IN (0, 1));
+ALTER TABLE shops ADD COLUMN delivery_fee INTEGER CHECK (delivery_fee >= 0);
+ALTER TABLE orders ADD COLUMN shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL;
+ALTER TABLE orders ADD COLUMN checkout TEXT NOT NULL DEFAULT '';
+ALTER TABLE orders ADD COLUMN delivery_fee INTEGER;
+ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT '' CHECK (payment_method IN ('', 'mpesa', 'on_delivery'));
+ALTER TABLE orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT '' CHECK (payment_status IN ('', 'unpaid', 'submitted', 'paid', 'refund_due', 'refunded'));
+ALTER TABLE orders ADD COLUMN mpesa_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE order_items ADD COLUMN stock_taken INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE order_events ADD COLUMN kind TEXT NOT NULL DEFAULT 'status' CHECK (kind IN ('status', 'payment'));
+CREATE TABLE password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX sessions_user_id ON sessions (user_id);
+CREATE INDEX shops_owner_id ON shops (owner_id);
+CREATE INDEX products_shop_id ON products (shop_id, position);
+CREATE INDEX order_items_order_id ON order_items (order_id);
+CREATE INDEX order_events_order_id ON order_events (order_id);
+CREATE INDEX orders_user_id ON orders (user_id);
+CREATE INDEX orders_shop_id ON orders (shop_id, status);
+CREATE INDEX orders_checkout ON orders (shopper_key, checkout);
+CREATE UNIQUE INDEX orders_mpesa_code ON orders (mpesa_code) WHERE mpesa_code <> '';
+CREATE INDEX password_resets_user_id ON password_resets (user_id);
+UPDATE orders SET checkout = ref;
+UPDATE orders SET user_id = NULL WHERE user_id IS NOT NULL AND shopper_key <> 'user-' || user_id;
+";
+
+/// An earlier order with products of one single shop belongs to that shop. The rest stays with the
+/// admins.
+pub const SHOP_OF_EARLIER_ORDERS: &str = "
+UPDATE orders SET shop_id = (SELECT MIN(i.shop_id) FROM order_items i WHERE i.order_id = orders.id)
+ WHERE shop_id IS NULL
+   AND (SELECT COUNT(DISTINCT COALESCE(i.shop_id, -1)) FROM order_items i WHERE i.order_id = orders.id) = 1
+   AND EXISTS (SELECT 1 FROM shops s JOIN order_items i ON i.shop_id = s.id WHERE i.order_id = orders.id);
+";
+
+/// Brings a data file from an earlier version up to date: completely, or not at all.
+fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
+    if meta(conn, "shop_orders")? {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    // Another program may have done it while this one waited for its turn.
+    if meta(&tx, "shop_orders")? {
+        return Ok(());
+    }
+    tx.execute_batch(SHOP_ORDERS)?;
+    tx.execute_batch(SHOP_OF_EARLIER_ORDERS)?;
+    tx.execute("INSERT INTO meta (key, value) VALUES ('shop_orders', '1')", [])?;
+    tx.commit()
+}
+
 /// Opens the database, creates tables, seeds the CASINI shop once and imports the old shoppers.json.
 pub fn open(db_path: &Path, legacy_json: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(parent) = db_path.parent() {
@@ -98,6 +160,7 @@ pub fn open(db_path: &Path, legacy_json: &Path) -> Result<Connection, Box<dyn st
     }
     let mut conn = Connection::open(db_path)?;
     conn.execute_batch(SCHEMA)?;
+    upgrade(&mut conn)?;
     seed_catalog(&mut conn)?;
     migrate_shoppers(&mut conn, legacy_json)?;
     crate::orders::migrate_demo_orders(&mut conn)?;
@@ -137,11 +200,11 @@ fn seed_catalog(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>>
 
 pub fn insert_product(conn: &Connection, shop_id: i64, position: i64, p: &Product) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO products (id, shop_id, position, name, type, vessel, description, price, height_cm, size, light, tags, scale, image)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT INTO products (id, shop_id, position, name, type, vessel, description, price, height_cm, size, light, tags, scale, image, stock)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             p.id, shop_id, position, p.name, p.r#type, p.vessel, p.description, p.price, p.height_cm,
-            p.size, p.light, serde_json::to_string(&p.tags).unwrap_or_else(|_| "[]".into()), p.scale, p.image
+            p.size, p.light, serde_json::to_string(&p.tags).unwrap_or_else(|_| "[]".into()), p.scale, p.image, p.stock
         ],
     )?;
     Ok(())
@@ -188,6 +251,7 @@ pub fn product_from_row(row: &crate::database::Row) -> rusqlite::Result<Product>
         tags: serde_json::from_str(&tags).unwrap_or_default(),
         scale: row.get("scale")?,
         image: row.get("image")?,
+        stock: row.get("stock")?,
         shop: row.get("shop_name").ok(),
     })
 }
@@ -249,8 +313,15 @@ pub fn adopt(tx: &Transaction, from: &str, to: &str, user_id: Option<i64>) -> ru
 pub fn open_postgres(url: &str) -> Result<Database, Box<dyn std::error::Error>> {
     let db = Database::postgres(url)?;
     let mut conn = db.get()?;
-    // Schema is installed explicitly by the migration, never by an application request.
-    let _: i64 = conn.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0))?;
+    // Tables are installed explicitly with the migrations, never by an application request.
+    let ready: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'customize' AND table_name IN ('meta', 'password_resets')",
+        [],
+        |r| r.get(0),
+    )?;
+    if ready < 2 {
+        return Err("The PostgreSQL database is not up to date. Apply the files in supabase/migrations, in order, and start again.".into());
+    }
     seed_catalog(&mut conn)?;
     drop(conn);
     Ok(db)

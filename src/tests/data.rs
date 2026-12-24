@@ -3,8 +3,7 @@ use super::*;
 
 #[test]
 fn old_shoppers_json_is_imported_once() {
-    let dir = std::env::temp_dir().join(format!("customize-test-{}-import", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = empty_dir("import");
     std::fs::create_dir_all(&dir).expect("dir");
     let legacy = dir.join("shoppers.json");
     std::fs::write(&legacy, r#"{"legacy-shopper-01":{"previews":{},"saved":["calla"],"orders":[]}}"#).expect("write");
@@ -17,8 +16,7 @@ fn old_shoppers_json_is_imported_once() {
 
 #[test]
 fn old_demo_orders_are_moved_into_tracking() {
-    let dir = std::env::temp_dir().join(format!("customize-test-{}-orders-import", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = empty_dir("orders-import");
     std::fs::create_dir_all(&dir).expect("dir");
     let legacy = dir.join("shoppers.json");
     std::fs::write(&legacy, r#"{"legacy-shopper-02":{"previews":{},"saved":[],"orders":[{"id":"old-order-0001","product_id":"tulips","amount":3100}]}}"#).expect("write");
@@ -27,11 +25,105 @@ fn old_demo_orders_are_moved_into_tracking() {
         .query_row("SELECT o.status, o.total, i.name FROM orders o JOIN order_items i ON i.order_id = o.id", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .expect("migrated order");
     assert_eq!((status.as_str(), total, item.as_str()), ("placed", 3100, "Apricot Tulips"));
+    let shop: Option<i64> = conn.query_row("SELECT shop_id FROM orders", [], |r| r.get(0)).expect("shop");
+    assert_eq!(shop, Some(1), "it belongs to the shop that sells tulips");
     drop(conn);
     // Opening again does not duplicate it.
     let conn = store::open(&dir.join("customize.db"), &legacy).expect("reopen");
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0)).expect("count");
     assert_eq!(count, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Accounts, two shops and orders as the first version stored them.
+fn first_version_rows() -> String {
+    let hash = auth::hash_password("green-leaves");
+    format!(
+        "INSERT INTO users (name, email, password_hash, role, created_at) VALUES
+           ('Admin', 'admin@example.com', '{hash}', 'admin', 1), ('Amani', 'amani@example.com', '{hash}', 'shop_owner', 1);
+         INSERT INTO shops (name, slug, owner_id, created_at) VALUES ('CASINI', 'casini', NULL, 1), ('Nairobi Greens', 'nairobi-greens', 2, 1);
+         INSERT INTO products (id, shop_id, position, name, type, vessel, description, price, height_cm, size, light, tags, scale) VALUES
+           ('orchid', 1, 0, 'White Orchid', 'Plants', '', '', 4200, 48, '48 cm tall', '', '[]', 0.35),
+           ('kentia_palm', 2, 0, 'Kentia Palm', 'Plants', '', '', 5400, 80, '80 cm tall', '', '[]', 0.3);
+         INSERT INTO meta (key, value) VALUES ('seeded', '1'), ('shoppers_migrated', '1'), ('orders_migrated', '1');
+         INSERT INTO shoppers (id, data) VALUES ('user-2', '{{\"previews\":{{}},\"saved\":[\"orchid\"],\"orders\":[]}}');
+         INSERT INTO orders (ref, shopper_key, user_id, customer_name, phone, total, status, created_at, updated_at) VALUES
+           ('ref-of-an-account', 'user-2', 2, 'Amani', '0712345678', 4200, 'placed', 5, 5),
+           ('ref-with-odd-name', 'user-00000002', 2, 'Somebody', '0799999999', 4200, 'placed', 6, 6),
+           ('ref-of-both-shops', 'device-0000001', NULL, 'Guest', '0733333333', 9600, 'placed', 7, 7),
+           ('ref-of-greens-only', 'device-0000001', NULL, 'Guest', '0733333333', 5400, 'confirmed', 8, 8);
+         INSERT INTO order_items (order_id, product_id, name, shop_id, shop_name, price, quantity) VALUES
+           (1, 'orchid', 'White Orchid', 1, 'CASINI', 4200, 1), (2, 'orchid', 'White Orchid', 1, 'CASINI', 4200, 1),
+           (3, 'orchid', 'White Orchid', 1, 'CASINI', 4200, 1), (3, 'kentia_palm', 'Kentia Palm', 2, 'Nairobi Greens', 5400, 1),
+           (4, 'kentia_palm', 'Kentia Palm', 2, 'Nairobi Greens', 5400, 1);
+         INSERT INTO order_events (order_id, status, actor, at) VALUES (1, 'placed', 'customer', 5), (2, 'placed', 'customer', 6), (3, 'placed', 'customer', 7),
+           (4, 'placed', 'customer', 8), (4, 'confirmed', 'admin:admin@example.com', 9);"
+    )
+}
+
+#[tokio::test]
+async fn data_of_the_first_version_keeps_working() {
+    let dir = empty_dir("upgrade");
+    std::fs::create_dir_all(&dir).unwrap();
+    let postgres = std::env::var("CUSTOMIZE_TEST_DATABASE_URL").ok().map(|url| {
+        let [first, rest @ ..] = &migrations()[..] else { panic!("migrations") };
+        let url = fresh_postgres(&url, "upgrade");
+        let db = Database::postgres(&url).unwrap();
+        let conn = db.get().unwrap();
+        conn.execute_batch(first).unwrap();
+        conn.execute_batch(&first_version_rows()).unwrap();
+        assert!(router(Server::settings(&dir, Some(&url))).is_err(), "the server says which files are missing instead of half working");
+        // Applying a file twice changes nothing.
+        for migration in rest.iter().chain(rest) {
+            conn.execute_batch(migration).unwrap();
+        }
+        url
+    });
+    if postgres.is_none() {
+        let conn = Connection::open(&dir.join("customize.db")).unwrap();
+        conn.execute_batch(store::SCHEMA).unwrap();
+        conn.execute_batch(&first_version_rows()).unwrap();
+    }
+    let server = Server::open(dir, postgres);
+    let _started_again = server.twin();
+
+    let mut owner = Browser::new(&server);
+    owner.log_in("amani@example.com", "green-leaves").await;
+    let own = owner.orders().await;
+    assert_eq!(own.len(), 1, "an account has the orders of its own record");
+    assert_eq!((own[0]["checkout"].as_str(), own[0]["payment"]["status"].as_str(), own[0]["total"].as_i64()), (Some("ref-of-an-account"), Some(""), Some(4200)));
+    assert_eq!(owner.get("/api/catalog").await["saved"], json!(["orchid"]));
+    assert!(owner.get("/api/catalog").await["products"][0].get("stock").is_none(), "nothing is counted until the shop enters a number");
+
+    let mut admin = Browser::new(&server);
+    admin.log_in("admin@example.com", "green-leaves").await;
+    let all = admin.get("/api/admin/orders").await;
+    let shops: Vec<Value> = all["orders"].as_array().unwrap().iter().rev().map(|order| order["shop"]["id"].clone()).collect();
+    assert_eq!(shops, [json!(1), json!(1), Value::Null, json!(2)]);
+    let owned = owner.get("/api/admin/orders").await;
+    assert_eq!(owned["orders"].as_array().unwrap().iter().map(|order| order["id"].clone()).collect::<Vec<_>>(), [4]);
+    // Earlier orders move on like new ones, and new ones can be placed.
+    owner.put("/api/admin/orders/4", json!({"status": "preparing"})).await;
+    let (status, view) = owner.order("order-ref-0001", &[("orchid", 1)], json!({})).await;
+    assert_eq!((status, view["placed"][0]["number"].as_str()), (StatusCode::OK, Some("CU-000005")));
+}
+
+#[test]
+fn an_upgrade_happens_completely_or_not_at_all() {
+    let dir = empty_dir("half-upgrade");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("customize.db");
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch(store::SCHEMA).unwrap();
+    conn.execute_batch(&first_version_rows()).unwrap();
+    // Something is in the way of the last step.
+    conn.execute_batch("CREATE TABLE password_resets (other TEXT)").unwrap();
+    assert!(store::open(&file, &dir.join("shoppers.json")).is_err());
+    assert!(conn.query_row("SELECT stock FROM products", [], |_| Ok(())).is_err(), "nothing was changed");
+    conn.execute_batch("DROP TABLE password_resets").unwrap();
+    let conn = store::open(&file, &dir.join("shoppers.json")).expect("upgrade");
+    let orders: i64 = conn.query_row("SELECT COUNT(*) FROM orders WHERE checkout = ref", [], |r| r.get(0)).unwrap();
+    assert_eq!(orders, 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
