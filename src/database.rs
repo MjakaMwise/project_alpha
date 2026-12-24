@@ -1,10 +1,16 @@
 //! A small common SQL interface for the embedded SQLite and server PostgreSQL stores.
-//! Values stay bound parameters; PostgreSQL runs on a dedicated worker thread.
+//! Values stay bound parameters. SQLite requests take turns on one connection; PostgreSQL
+//! requests share a small pool, which replaces a broken connection by itself.
 use rusqlite::{
     Result, ToSql,
     types::{FromSql, ToSqlOutput, Value, ValueRef},
 };
-use std::{cell::Cell, path::Path};
+use std::{
+    cell::Cell,
+    ops::{Deref, DerefMut},
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 #[derive(Clone)]
 pub struct Param {
@@ -98,10 +104,65 @@ impl Row {
         })
     }
 }
+/// The store behind the server. Every request borrows a connection from it.
+pub enum Database {
+    Sqlite(Mutex<Connection>),
+    #[cfg(not(target_os = "android"))]
+    Postgres(pg::Pool),
+}
+impl Database {
+    pub fn sqlite(conn: Connection) -> Self {
+        Self::Sqlite(Mutex::new(conn))
+    }
+    #[cfg(not(target_os = "android"))]
+    pub fn postgres(url: &str) -> Result<Self> {
+        Ok(Self::Postgres(pg::Pool::connect(url)?))
+    }
+    /// A connection for one request; it is free again when the lease is dropped.
+    /// Never ask for a second one while holding the first: with SQLite there is only one.
+    pub fn get(&self) -> Result<Lease<'_>> {
+        match self {
+            // A request that panicked has already rolled back, so the connection is still good.
+            Self::Sqlite(conn) => Ok(Lease::Shared(
+                conn.lock().unwrap_or_else(PoisonError::into_inner),
+            )),
+            #[cfg(not(target_os = "android"))]
+            Self::Postgres(pool) => Ok(Lease::Pooled(Connection {
+                backend: Backend::Postgres(pool.get()?),
+                last_id: Cell::new(0),
+            })),
+        }
+    }
+}
+pub enum Lease<'a> {
+    Shared(MutexGuard<'a, Connection>),
+    #[cfg(not(target_os = "android"))]
+    Pooled(Connection),
+}
+impl Deref for Lease<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Shared(conn) => conn,
+            #[cfg(not(target_os = "android"))]
+            Self::Pooled(conn) => conn,
+        }
+    }
+}
+impl DerefMut for Lease<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        match self {
+            Self::Shared(conn) => conn,
+            #[cfg(not(target_os = "android"))]
+            Self::Pooled(conn) => conn,
+        }
+    }
+}
+
 enum Backend {
     Sqlite(rusqlite::Connection),
     #[cfg(not(target_os = "android"))]
-    Postgres(pg::Worker),
+    Postgres(pg::Lease),
 }
 pub struct Connection {
     backend: Backend,
@@ -111,13 +172,6 @@ impl Connection {
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self {
             backend: Backend::Sqlite(rusqlite::Connection::open(path)?),
-            last_id: Cell::new(0),
-        })
-    }
-    #[cfg(not(target_os = "android"))]
-    pub fn postgres(url: &str) -> Result<Self> {
-        Ok(Self {
-            backend: Backend::Postgres(pg::Worker::connect(url)?),
             last_id: Cell::new(0),
         })
     }
@@ -185,7 +239,13 @@ impl Connection {
         self.prepare(sql)
     }
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
-        self.execute_batch("BEGIN")?;
+        // SQLite allows one writer at a time. Queueing at the start means a transaction never
+        // finds out halfway that another program got there first.
+        self.execute_batch(match &self.backend {
+            Backend::Sqlite(_) => "BEGIN IMMEDIATE",
+            #[cfg(not(target_os = "android"))]
+            Backend::Postgres(_) => "BEGIN",
+        })?;
         Ok(Transaction {
             conn: self,
             committed: false,
@@ -223,6 +283,21 @@ impl std::ops::Deref for Transaction<'_> {
     }
 }
 impl Transaction<'_> {
+    /// Makes transactions about the same thing (one shopper, the list of admins) wait for each
+    /// other until they end. SQLite needs nothing here: its transactions already run one by one.
+    pub fn take_turns(&self, about: &str) -> Result<()> {
+        match &self.conn.backend {
+            Backend::Sqlite(_) => {
+                let _ = about;
+                Ok(())
+            }
+            #[cfg(not(target_os = "android"))]
+            Backend::Postgres(_) => self
+                .conn
+                .execute("SELECT pg_advisory_xact_lock(hashtextextended(?1, 0))", [about])
+                .map(|_| ()),
+        }
+    }
     pub fn commit(mut self) -> Result<()> {
         self.conn.execute_batch("COMMIT")?;
         self.committed = true;
@@ -240,16 +315,37 @@ impl Drop for Transaction<'_> {
 #[cfg(not(target_os = "android"))]
 mod pg {
     use super::*;
-    use sqlx::{Column, Connection as _, Row as _, TypeInfo, ValueRef as _};
-    use std::sync::mpsc;
+    use sqlx::{
+        Column, Connection as _, Executor as _, Row as _, TypeInfo, ValueRef as _,
+        postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    };
+    use std::{future::Future, sync::mpsc, time::Duration};
+    use tokio::{
+        runtime::{Builder, Handle, Runtime},
+        time::timeout,
+    };
     type Output = Result<(usize, Vec<Row>, Option<i64>)>;
-    enum Request {
-        Run(String, Vec<Param>, bool, mpsc::SyncSender<Output>),
-        Batch(String, mpsc::SyncSender<Result<()>>),
+    type Pooled = sqlx::pool::PoolConnection<sqlx::Postgres>;
+
+    const CONNECTIONS: u32 = 5;
+    /// How long a request waits for a connection, a new one included.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    /// A waiting connection that does not answer within this time is replaced.
+    const PING: Duration = Duration::from_secs(2);
+    /// PostgreSQL stops a statement after 15 seconds itself. No answer by now means the line is dead.
+    const ANSWER: Duration = Duration::from_secs(20);
+
+    pub struct Pool {
+        pool: sqlx::PgPool,
+        // Queries run on their own runtime, so a request can simply wait for the answer.
+        // It is only empty while the pool is being dropped.
+        runtime: Option<Runtime>,
     }
-    pub struct Worker {
-        sender: mpsc::Sender<Request>,
+    pub struct Lease {
+        conn: Cell<Option<Pooled>>,
+        runtime: Handle,
     }
+
     fn err(e: sqlx::Error) -> rusqlite::Error {
         if e.as_database_error()
             .and_then(|e| e.code())
@@ -262,87 +358,118 @@ mod pg {
         }
         rusqlite::Error::ToSqlConversionFailure(Box::new(e))
     }
-    fn channel_error() -> rusqlite::Error {
-        rusqlite::Error::InvalidQuery
+    fn lost() -> rusqlite::Error {
+        err(sqlx::Error::Io(std::io::ErrorKind::ConnectionAborted.into()))
     }
-    impl Worker {
+
+    /// Runs `work` on the database runtime and waits for its result.
+    fn wait<T: Send + 'static>(
+        runtime: &Handle,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        runtime.spawn(async move {
+            let _ = tx.send(work.await);
+        });
+        rx.recv().map_err(|_| lost())
+    }
+
+    /// What leaves this machine always travels over verified TLS, whatever the address asks for.
+    /// Only a database on this same machine may do without.
+    pub(super) fn options(url: &str) -> Result<PgConnectOptions> {
+        let options: PgConnectOptions = url.parse().map_err(err)?;
+        let options = options.application_name("customize");
+        let local = options.get_socket().is_some()
+            || matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+        Ok(if local { options } else { options.ssl_mode(PgSslMode::VerifyFull) })
+    }
+
+    impl Pool {
         pub fn connect(url: &str) -> Result<Self> {
-            let url = url.to_owned();
-            let (sender, receiver) = mpsc::channel();
-            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = ready_tx
-                            .send(Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e))));
-                        return;
-                    }
-                };
-                runtime.block_on(async move {
-                    let options = match url.parse::<sqlx::postgres::PgConnectOptions>() {
-                        Ok(o) => o
-                            .ssl_mode(sqlx::postgres::PgSslMode::VerifyFull)
-                            .application_name("customize"),
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(err(e)));
-                            return;
-                        }
-                    };
-                    let mut conn = match sqlx::PgConnection::connect_with(&options).await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(err(e)));
-                            return;
-                        }
-                    };
-                    if let Err(e) = sqlx::raw_sql(
-                        "SET search_path TO customize; SET statement_timeout TO '15s'",
-                    )
-                    .execute(&mut conn)
-                    .await
-                    {
-                        let _ = ready_tx.send(Err(err(e)));
-                        return;
-                    }
-                    let _ = ready_tx.send(Ok(()));
-                    while let Ok(request) = receiver.recv() {
-                        match request {
-                            Request::Run(sql, values, write, reply) => {
-                                let _ = reply.send(run(&mut conn, &sql, values, write).await);
-                            }
-                            Request::Batch(sql, reply) => {
-                                let _ = reply.send(
-                                    sqlx::raw_sql(&sql)
-                                        .execute(&mut conn)
-                                        .await
-                                        .map(|_| ())
-                                        .map_err(err),
-                                );
-                            }
-                        }
-                    }
-                });
-            });
-            ready_rx.recv().map_err(|_| channel_error())??;
-            Ok(Self { sender })
+            let options = options(url)?;
+            let runtime = Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("customize-db")
+                .enable_all()
+                .build()
+                .map_err(|e| err(sqlx::Error::Io(e)))?;
+            let pool = PgPoolOptions::new()
+                .max_connections(CONNECTIONS)
+                .acquire_timeout(PATIENCE)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        conn.execute("SET search_path TO customize; SET statement_timeout TO '15s'")
+                            .await
+                            .map(|_| ())
+                    })
+                })
+                // Our own check instead of the built-in one, which waits for a silent line forever.
+                .test_before_acquire(false)
+                .before_acquire(|conn, _| {
+                    Box::pin(async move {
+                        timeout(PING, conn.ping()).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+                        Ok(true)
+                    })
+                })
+                .connect_with(options);
+            let pool = wait(runtime.handle(), pool)?.map_err(err)?;
+            Ok(Self { pool, runtime: Some(runtime) })
         }
+        pub fn get(&self) -> Result<Lease> {
+            let runtime = self.runtime.as_ref().ok_or_else(lost)?.handle().clone();
+            let pool = self.pool.clone();
+            let conn = wait(&runtime, async move { pool.acquire().await })?.map_err(err)?;
+            Ok(Lease { conn: Cell::new(Some(conn)), runtime })
+        }
+    }
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            // Dropping a runtime waits for it, which is not allowed inside another runtime.
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            // The connection checks itself on the way back to the pool, and needs a runtime for that.
+            let _runtime = self.runtime.enter();
+            drop(self.conn.take());
+        }
+    }
+    impl Lease {
         pub fn run(&self, sql: &str, values: Vec<Param>, write: bool) -> Output {
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.sender
-                .send(Request::Run(sql.into(), values, write, tx))
-                .map_err(|_| channel_error())?;
-            rx.recv().map_err(|_| channel_error())?
+            let sql = sql.to_owned();
+            self.answer(move |mut conn| async move {
+                let result = timeout(ANSWER, run(&mut conn, &sql, values, write)).await;
+                (conn, result.ok())
+            })
         }
         pub fn batch(&self, sql: &str) -> Result<()> {
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.sender
-                .send(Request::Batch(sql.into(), tx))
-                .map_err(|_| channel_error())?;
-            rx.recv().map_err(|_| channel_error())?
+            let sql = sql.to_owned();
+            self.answer(move |mut conn| async move {
+                let result = timeout(ANSWER, conn.execute(sql.as_str())).await;
+                (conn, result.ok().map(|done| done.map(|_| ()).map_err(err)))
+            })
+        }
+        /// Hands the connection to `work` and takes it back. One that gave no answer in time is
+        /// closed instead, because nobody knows what state it is in; the pool opens a new one.
+        fn answer<T, F, W>(&self, work: F) -> Result<T>
+        where
+            T: Send + 'static,
+            F: FnOnce(Pooled) -> W,
+            W: Future<Output = (Pooled, Option<Result<T>>)> + Send + 'static,
+        {
+            let conn = self.conn.take().ok_or_else(lost)?;
+            let (mut conn, result) = wait(&self.runtime, work(conn))?;
+            let Some(result) = result else {
+                conn.close_on_drop();
+                let _runtime = self.runtime.enter();
+                drop(conn);
+                return Err(lost());
+            };
+            self.conn.set(Some(conn));
+            result
         }
     }
     pub(super) fn translate(sql: &str, values: &[Param]) -> String {
@@ -461,6 +588,20 @@ mod tests {
         let values: Vec<Param> = (0..12i64).map(|n| n.param()).collect();
         let sql = pg::translate("SELECT ?1, ?12", &values);
         assert_eq!(sql, "SELECT ($1::text::BIGINT), ($12::text::BIGINT)");
+    }
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_database_on_another_machine_always_uses_verified_tls() {
+        use sqlx::postgres::PgSslMode;
+        let mode = |url: &str| pg::options(url).unwrap().get_ssl_mode();
+        for url in [
+            "postgres://u:p@db.example.com/shop",
+            "postgres://u:p@db.example.com/shop?sslmode=disable",
+            "postgres://u:p@localhost.example.com/shop?sslmode=prefer",
+        ] {
+            assert!(matches!(mode(url), PgSslMode::VerifyFull), "{url}");
+        }
+        assert!(matches!(mode("postgres://u:p@127.0.0.1/shop?sslmode=disable"), PgSslMode::Disable));
     }
     #[test]
     fn rollback_and_typed_nullable_rows() {

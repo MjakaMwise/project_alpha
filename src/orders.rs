@@ -250,7 +250,7 @@ fn owner(conn: &Connection, headers: &HeaderMap, shopper: &str) -> Result<(Strin
     if !valid_id(shopper) {
         return Err(bad("Invalid session."));
     }
-    Ok(match session_user(conn, headers) {
+    Ok(match session_user(conn, headers)? {
         Some(user) => (crate::user_key(user.id), Some(user.id)),
         None => (shopper.to_string(), None),
     })
@@ -259,7 +259,7 @@ fn owner(conn: &Connection, headers: &HeaderMap, shopper: &str) -> Result<(Strin
 /* ---------- shopper ---------- */
 
 pub async fn mine(State(app): State<Arc<App>>, headers: HeaderMap, Path(shopper): Path<String>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     let (key, user) = owner(&conn, &headers, &shopper)?;
     let ids: Vec<i64> = conn
         .prepare("SELECT id FROM orders WHERE shopper_key = ?1 OR (?2 IS NOT NULL AND user_id = ?2) ORDER BY id DESC LIMIT 100")
@@ -286,7 +286,7 @@ pub async fn lookup(State(app): State<Arc<App>>, Json(body): Json<Lookup>) -> Re
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait 15 minutes and try again."));
         }
     }
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     let found = parse_number(&body.number).and_then(|id| {
         conn.query_row("SELECT phone FROM orders WHERE id = ?1", [id], |r| r.get::<_, String>(0))
             .optional()
@@ -314,7 +314,7 @@ pub struct CancelBody {
 }
 
 pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(order): Path<String>, Json(body): Json<CancelBody>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     let (key, user) = owner(&conn, &headers, &body.shopper)?;
     let id = parse_number(&order).ok_or_else(|| error(StatusCode::NOT_FOUND, "Order not found."))?;
     let status: String = conn
@@ -336,7 +336,7 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(order)
 /* ---------- admin ---------- */
 
 pub async fn admin_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     let get = |name: &str| query.get(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let status = get("status").filter(|s| STATUSES.contains(&s.as_str()) || s == "active");
@@ -376,7 +376,7 @@ pub async fn admin_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q
 }
 
 pub async fn admin_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     Ok(Json(order_json(&conn, id)?))
 }
@@ -389,7 +389,7 @@ pub struct StatusInput {
 }
 
 pub async fn admin_update(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>, Json(input): Json<StatusInput>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     let admin = require_admin(&conn, &headers)?;
     let current: String = conn
         .query_row("SELECT status FROM orders WHERE id = ?1", [id], |r| r.get(0))

@@ -111,7 +111,7 @@ fn list_shop_rows(conn: &Connection, id: Option<i64>, pattern: &str) -> Result<V
 }
 
 pub async fn list_shops(State(app): State<Arc<App>>, headers: HeaderMap, query: Search) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     Ok(Json(json!({ "shops": list_shop_rows(&conn, None, &like(&query))? })))
 }
@@ -162,7 +162,7 @@ fn slug_taken(result: rusqlite::Result<usize>) -> Result<usize, ApiError> {
 }
 
 pub async fn create_shop(State(app): State<Arc<App>>, headers: HeaderMap, Json(input): Json<ShopInput>) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     let (name, slug, description, owner, status) = shop_fields(&conn, input)?;
     slug_taken(conn.execute(
@@ -173,7 +173,7 @@ pub async fn create_shop(State(app): State<Arc<App>>, headers: HeaderMap, Json(i
 }
 
 pub async fn update_shop(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>, Json(input): Json<ShopInput>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     shop_json(&conn, id)?;
     let (name, slug, description, owner, status) = shop_fields(&conn, input)?;
@@ -185,7 +185,7 @@ pub async fn update_shop(State(app): State<Arc<App>>, headers: HeaderMap, Path(i
 }
 
 pub async fn delete_shop(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     if conn.execute("DELETE FROM shops WHERE id = ?1", [id]).map_err(db_error)? == 0 {
         return Err(not_found("Shop not found."));
@@ -266,7 +266,7 @@ fn product_fields(id: String, input: ProductInput) -> Result<Product, ApiError> 
 }
 
 pub async fn list_products(State(app): State<Arc<App>>, headers: HeaderMap, Path(shop): Path<i64>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     shop_json(&conn, shop)?;
     let mut statement = conn
@@ -280,7 +280,7 @@ pub async fn list_products(State(app): State<Arc<App>>, headers: HeaderMap, Path
 }
 
 pub async fn create_product(State(app): State<Arc<App>>, headers: HeaderMap, Path(shop): Path<i64>, Json(input): Json<ProductInput>) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     shop_json(&conn, shop)?;
     let mut product = product_fields(String::new(), input)?;
@@ -311,7 +311,7 @@ pub async fn create_product(State(app): State<Arc<App>>, headers: HeaderMap, Pat
 }
 
 pub async fn update_product(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(input): Json<ProductInput>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     let product = product_fields(id.clone(), input)?;
     let changed = conn
@@ -332,7 +332,7 @@ pub async fn update_product(State(app): State<Arc<App>>, headers: HeaderMap, Pat
 }
 
 pub async fn delete_product(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     if conn.execute("DELETE FROM products WHERE id = ?1", [&id]).map_err(db_error)? == 0 {
         return Err(not_found("Product not found."));
@@ -343,7 +343,7 @@ pub async fn delete_product(State(app): State<Arc<App>>, headers: HeaderMap, Pat
 /* ---------- users ---------- */
 
 pub async fn list_users(State(app): State<Arc<App>>, headers: HeaderMap, query: Search) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     require_admin(&conn, &headers)?;
     let mut statement = conn
         .prepare("SELECT id, name, email, role, created_at FROM users WHERE name LIKE ?1 OR email LIKE ?1 ORDER BY id")
@@ -361,7 +361,7 @@ pub struct RoleInput {
 }
 
 pub async fn update_user(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>, Json(input): Json<RoleInput>) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     let me = require_admin(&conn, &headers)?;
     if !ROLES.contains(&input.role.as_str()) {
         return Err(bad("Role must be shopper, shop_owner or admin."));
@@ -393,7 +393,7 @@ pub async fn update_user(State(app): State<Arc<App>>, headers: HeaderMap, Path(i
 
 pub async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, ApiError> {
     {
-        let conn = app.db.lock().expect("db lock");
+        let conn = app.conn()?;
         require_admin(&conn, &headers)?;
     }
     // Trust the file's first bytes, not its name or the declared type.

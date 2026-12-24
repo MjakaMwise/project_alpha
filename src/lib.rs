@@ -1,11 +1,13 @@
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode},
-    response::Redirect,
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post, put},
 };
-use crate::database::Connection;
+use crate::database::{Connection, Database, Lease};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -68,7 +70,7 @@ struct OrderItem {
 }
 
 struct App {
-    db: Mutex<Connection>,
+    db: Database,
     uploads: PathBuf,
     // Failed logins per email address: (count, first failure), for basic rate limiting.
     login_failures: Mutex<HashMap<String, (u32, Instant)>>,
@@ -99,10 +101,41 @@ enum Interaction {
     },
 }
 
+impl App {
+    /// The database connection for one request.
+    fn conn(&self) -> Result<Lease<'_>, ApiError> {
+        self.db.get().map_err(|cause| {
+            eprintln!("No database connection: {cause}");
+            error(StatusCode::SERVICE_UNAVAILABLE, "The shop cannot reach its records right now. Try again in a minute.")
+        })
+    }
+}
+
 type ApiError = (StatusCode, Json<Value>);
 
 fn error(status: StatusCode, message: &str) -> ApiError {
     (status, Json(json!({ "error": message })))
+}
+
+/// The largest request the server takes: a product image.
+const MAX_BODY: usize = 5 * 1024 * 1024;
+
+/// Runs an API request on a thread that may wait for the database, so pages and pictures stay quick
+/// when the database is slow. A request that fails badly still gets an answer.
+async fn on_its_own_thread(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    // Read everything first: a slow phone should not keep a thread busy.
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "That is larger than 5 MB.").into_response();
+    };
+    let request = Request::from_parts(parts, Body::from(body));
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(next.run(request)))
+        .await
+        .unwrap_or_else(|cause| {
+            eprintln!("Request failed: {cause}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong. Try again.").into_response()
+        })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -262,7 +295,7 @@ fn shopper_context(conn: &Connection, headers: &HeaderMap, id: &str) -> Result<(
     if !valid_id(id) {
         return Err(error(StatusCode::BAD_REQUEST, "Invalid session."));
     }
-    let key = match auth::session_user(conn, headers) {
+    let key = match auth::session_user(conn, headers)? {
         Some(user) => user_key(user.id),
         None => id.to_string(),
     };
@@ -274,7 +307,7 @@ async fn catalog(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     let (products, key) = shopper_context(&conn, &headers, &id)?;
     let shopper = store::load_shopper(&conn, &key).map_err(auth::db_error)?;
     Ok(catalog_view(&products, &shopper))
@@ -286,9 +319,11 @@ async fn record(
     headers: HeaderMap,
     Json(interaction): Json<Interaction>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut db = app.db.lock().expect("db lock");
+    let mut db = app.conn()?;
     let conn = db.transaction().map_err(auth::db_error)?;
     let (products, key) = shopper_context(&conn, &headers, &id)?;
+    // Two requests from one shopper must not overwrite each other's changes.
+    conn.take_turns(&key).map_err(auth::db_error)?;
     // Checkout details are checked before anything is saved.
     let checkout = match &interaction {
         Interaction::DemoOrder { order_id, delivery, .. } | Interaction::CartOrder { order_id, delivery, .. } => Some((
@@ -317,15 +352,6 @@ async fn record(
 
 /// `legacy_json` is the old shoppers.json path. The database lives next to it as customize.db,
 /// and uploaded product images in uploads/.
-#[cfg(test)]
-fn router_with(
-    root: PathBuf,
-    legacy_json: PathBuf,
-    admin: Option<(String, String)>,
-) -> Result<Router, Box<dyn std::error::Error>> {
-    router_with_database(root, legacy_json, admin, None)
-}
-
 fn router_with_database(
     root: PathBuf,
     legacy_json: PathBuf,
@@ -333,26 +359,23 @@ fn router_with_database(
     database_url: Option<&str>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let data = legacy_json.parent().map(PathBuf::from).unwrap_or_default();
+    let local = || store::open(&data.join("customize.db"), &legacy_json).map(Database::sqlite);
     #[cfg(not(target_os = "android"))]
-    let conn = match database_url {
+    let db = match database_url {
         Some(url) if !url.trim().is_empty() => store::open_postgres(url)?,
         Some(_) => return Err("CUSTOMIZE_DATABASE_URL is empty".into()),
-        None => store::open(&data.join("customize.db"), &legacy_json)?,
+        None => local()?,
     };
     #[cfg(target_os = "android")]
-    let conn = { let _ = database_url; store::open(&data.join("customize.db"), &legacy_json)? };
-    auth::ensure_admin(&conn, admin)?;
+    let db = { let _ = database_url; local()? };
+    auth::ensure_admin(&*db.get()?, admin)?;
     let uploads = data.join("uploads");
     let app = Arc::new(App {
-        db: Mutex::new(conn),
+        db,
         uploads: uploads.clone(),
         login_failures: Mutex::new(HashMap::new()),
     });
-    let mut router = Router::new()
-        .route(
-            "/",
-            get(|| async { axum::response::Html(include_str!("../index.html")) }),
-        )
+    let api = Router::new()
         .route("/api/catalog/{id}", get(catalog))
         .route("/api/activity/{id}", post(record))
         .route("/api/auth/signup", post(auth::signup))
@@ -370,10 +393,14 @@ fn router_with_database(
         .route("/api/admin/orders/{id}", get(orders::admin_get).put(orders::admin_update))
         .route("/api/admin/users", get(admin::list_users))
         .route("/api/admin/users/{id}", put(admin::update_user))
+        .route("/api/admin/uploads", post(admin::upload).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .layer(middleware::from_fn(on_its_own_thread));
+    let mut router = Router::new()
         .route(
-            "/api/admin/uploads",
-            post(admin::upload).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+            "/",
+            get(|| async { axum::response::Html(include_str!("../index.html")) }),
         )
+        .merge(api)
         .route("/login", get(|| async { Redirect::to("/auth.html") }))
         .route("/signup", get(|| async { Redirect::to("/auth.html?mode=signup") }))
         .route("/admin", get(|| async { Redirect::to("/admin.html") }))

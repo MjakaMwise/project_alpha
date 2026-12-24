@@ -119,12 +119,14 @@ fn old_orders_without_items_still_load() {
 
 /* ---------- HTTP: accounts, admin, shops ---------- */
 
-use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
+/// One server with its own database: a SQLite file, or a PostgreSQL database when
+/// CUSTOMIZE_TEST_DATABASE_URL names a disposable server where databases may be created.
 struct Server {
     router: Router,
     dir: PathBuf,
+    postgres: Option<String>,
 }
 
 impl Drop for Server {
@@ -133,16 +135,63 @@ impl Drop for Server {
     }
 }
 
-fn server(name: &str) -> Server {
+impl Server {
+    /// Another server program on the same data.
+    fn router(dir: &std::path::Path, postgres: Option<&str>) -> Router {
+        router_with_database(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            dir.join("shoppers.json"),
+            Some(("admin@example.com".into(), "admin-password".into())),
+            postgres,
+        )
+        .expect("router")
+    }
+
+    /// The data behind the server, for what no page shows.
+    #[allow(dead_code)]
+    fn database(&self) -> Database {
+        match &self.postgres {
+            #[cfg(not(target_os = "android"))]
+            Some(url) => Database::postgres(url).expect("PostgreSQL"),
+            _ => Database::sqlite(Connection::open(&self.dir.join("customize.db")).expect("data file")),
+        }
+    }
+}
+
+fn empty_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("customize-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let router = router_with(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-        dir.join("shoppers.json"),
-        Some(("admin@example.com".into(), "admin-password".into())),
-    )
-    .expect("router");
-    Server { router, dir }
+    dir
+}
+
+fn server(name: &str) -> Server {
+    let dir = empty_dir(name);
+    let postgres = std::env::var("CUSTOMIZE_TEST_DATABASE_URL").ok().map(|url| postgres_database(&url, name));
+    Server { router: Server::router(&dir, postgres.as_deref()), dir, postgres }
+}
+
+/// Makes a fresh database with the migrations of this repository in it and returns its address.
+fn postgres_database(url: &str, name: &str) -> String {
+    let (address, options) = url.split_once('?').map_or((url, String::new()), |(a, o)| (a, format!("?{o}")));
+    let (server, _) = address.rsplit_once('/').expect("a PostgreSQL address with a database name");
+    let database = format!("customize_test_{}", name.replace('-', "_"));
+    let main = Database::postgres(url).expect("PostgreSQL");
+    let conn = main.get().expect("connection");
+    conn.execute_batch(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).expect("drop");
+    conn.execute_batch(&format!("CREATE DATABASE {database}")).expect("create");
+    let url = format!("{server}/{database}{options}");
+    let fresh = Database::postgres(&url).expect("PostgreSQL");
+    for migration in migrations() {
+        fresh.get().expect("connection").execute_batch(&migration).expect("migration");
+    }
+    url
+}
+
+fn migrations() -> Vec<String> {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("supabase/migrations");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).expect("migrations").map(|f| f.expect("file").path()).collect();
+    files.sort();
+    files.iter().map(|file| std::fs::read_to_string(file).expect("migration")).collect()
 }
 
 async fn call(server: &Server, method: &str, path: &str, cookie: Option<&str>, body: Option<Value>) -> (StatusCode, Option<String>, Value) {
@@ -477,51 +526,57 @@ fn old_demo_orders_are_moved_into_tracking() {
     assert_eq!(count, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// Run only against a disposable database with the migration installed and empty tables.
-#[cfg(not(target_os = "android"))]
+
+/* ---------- PostgreSQL ---------- */
+
 #[tokio::test]
-#[ignore = "requires CUSTOMIZE_TEST_DATABASE_URL pointing to an empty disposable PostgreSQL database"]
-async fn postgres_central_database_roundtrip() {
-    let url = std::env::var("CUSTOMIZE_TEST_DATABASE_URL").expect("test database URL");
-    let dir = std::env::temp_dir().join(format!("customize-pg-http-{}", std::process::id()));
-    let make = || router_with_database(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")), dir.join("shoppers.json"),
-        Some(("admin@example.com".into(), "admin-password".into())), Some(&url),
-    ).expect("PostgreSQL router");
-    let server = Server { router: make(), dir: dir.clone() };
+#[ignore = "needs CUSTOMIZE_TEST_DATABASE_URL"]
+async fn two_servers_share_one_postgres_database() {
+    let one = server("shared");
+    let two = Server { router: Server::router(&one.dir, one.postgres.as_deref()), dir: one.dir.clone(), postgres: one.postgres.clone() };
     let device = "postgres-device-0001";
-    let (status, _, _) = call(&server, "POST", &format!("/api/activity/{device}"), None,
-        Some(json!({"kind":"save","product_id":"fern","saved":true}))).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, cookie, _) = call(&server, "POST", "/api/auth/signup", None,
+    let (status, cookie, _) = call(&one, "POST", "/api/auth/signup", None,
         Some(json!({"name":"Amani","email":"PG@Example.com","password":"postgres-test-password","shopper":device}))).await;
     assert_eq!(status, StatusCode::CREATED);
     let cookie = cookie.unwrap();
-    let (status, _, _) = call(&server, "POST", "/api/auth/signup", None,
-        Some(json!({"name":"Again","email":"pg@example.com","password":"postgres-test-password"}))).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (status, _, _) = call(&server, "GET", "/api/admin/users", Some(&cookie), None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = place(&server, device, Some(&cookie), "postgres-order-0001").await;
-    assert_eq!(status, StatusCode::OK);
-    place(&server, device, Some(&cookie), "postgres-order-0001").await;
-    // A second independent application connection sees the same sessions, saves and orders.
-    let other = Server { router: make(), dir: dir.clone() };
-    let (_, _, catalog) = call(&other, "GET", "/api/catalog/another-device-0001", Some(&cookie), None).await;
-    assert_eq!(catalog["saved"], json!(["fern"]));
-    let (_, _, mine) = call(&other, "GET", &format!("/api/orders/mine/{device}"), Some(&cookie), None).await;
+    place(&one, device, Some(&cookie), "postgres-order-0001").await;
+    let (_, _, mine) = call(&two, "GET", &format!("/api/orders/mine/{device}"), Some(&cookie), None).await;
     assert_eq!(mine["orders"].as_array().unwrap().len(), 1);
-    let admin = login(&other, "admin@example.com", "admin-password").await;
-    let (status, _, orders) = call(&other, "GET", "/api/admin/orders?status=placed&q=Amani", Some(&admin), None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(orders["orders"].as_array().unwrap().len(), 1);
-    let id = mine["orders"][0]["id"].as_i64().unwrap();
-    let (status, _, _) = call(&other, "PUT", &format!("/api/admin/orders/{id}"), Some(&admin), Some(json!({"status":"confirmed"}))).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = call(&other, "GET", "/api/admin/shops", Some(&admin), None).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = call(&other, "POST", "/api/auth/logout", Some(&cookie), None).await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, _, me) = call(&server, "GET", "/api/auth/me", Some(&cookie), None).await;
+    call(&two, "POST", "/api/auth/logout", Some(&cookie), None).await;
+    let (_, _, me) = call(&one, "GET", "/api/auth/me", Some(&cookie), None).await;
     assert!(me["user"].is_null());
+}
+
+#[tokio::test]
+#[ignore = "needs CUSTOMIZE_TEST_DATABASE_URL"]
+async fn the_connection_to_postgres_comes_back_after_a_break() {
+    let server = server("break");
+    for _ in 0..3 {
+        let (status, _, _) = call(&server, "GET", "/api/catalog/break-device-0001", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        server.database().get().unwrap().execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()", [],
+        ).unwrap();
+        // The very next request already works, and changes are stored again.
+        let (status, _, view) = call(&server, "POST", "/api/activity/break-device-0001", None,
+            Some(json!({"kind":"save","product_id":"fern","saved":true}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["saved"], json!(["fern"]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs CUSTOMIZE_TEST_DATABASE_URL"]
+async fn many_requests_at_once_share_the_small_pool() {
+    let server = server("crowd");
+    let crowd: Vec<_> = (0..40).map(|n| {
+        let router = server.router.clone();
+        tokio::spawn(async move {
+            let request = Request::builder().uri(format!("/api/catalog/crowd-device-{n:04}")).body(Body::empty()).unwrap();
+            router.oneshot(request).await.unwrap().status()
+        })
+    }).collect();
+    for answer in crowd {
+        assert_eq!(answer.await.unwrap(), StatusCode::OK);
+    }
 }

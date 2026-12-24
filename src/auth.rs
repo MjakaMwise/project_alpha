@@ -116,19 +116,19 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The signed-in user for this request, if the session cookie is valid and unexpired.
-pub fn session_user(conn: &Connection, headers: &HeaderMap) -> Option<User> {
-    let token = session_token(headers)?;
+pub fn session_user(conn: &Connection, headers: &HeaderMap) -> Result<Option<User>, ApiError> {
+    let Some(token) = session_token(headers) else { return Ok(None) };
     conn.query_row(
         "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1 AND s.expires_at > ?2",
         params![token_hash(&token), store::now()],
         User::from_row,
     )
     .optional()
-    .unwrap_or(None)
+    .map_err(db_error)
 }
 
 pub fn require_admin(conn: &Connection, headers: &HeaderMap) -> Result<User, ApiError> {
-    match session_user(conn, headers) {
+    match session_user(conn, headers)? {
         None => Err(error(StatusCode::UNAUTHORIZED, "Please log in.")),
         Some(user) if user.role != "admin" => Err(error(StatusCode::FORBIDDEN, "Only admins can do this.")),
         Some(user) => Ok(user),
@@ -173,7 +173,7 @@ pub async fn signup(State(app): State<Arc<App>>, Json(body): Json<Signup>) -> Re
     }
     valid_password(&body.password)?;
     let hash = hash_password(&body.password);
-    let mut db = app.db.lock().expect("db lock");
+    let mut db = app.conn()?;
     let conn = db.transaction().map_err(db_error)?;
     let inserted = conn.execute(
         "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?1, ?2, ?3, 'shopper', ?4)",
@@ -217,7 +217,7 @@ pub async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Resu
         }
     }
     let found = {
-        let conn = app.db.lock().expect("db lock");
+        let conn = app.conn()?;
         conn.query_row("SELECT * FROM users WHERE email = ?1", [&email], |row| {
             Ok((User::from_row(row)?, row.get::<_, String>("password_hash")?))
         })
@@ -237,7 +237,7 @@ pub async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Resu
         }
     };
     app.login_failures.lock().expect("failure lock").remove(&email);
-    let conn = app.db.lock().expect("db lock");
+    let conn = app.conn()?;
     if let Some(shopper) = &body.shopper {
         store::adopt_shopper(&conn, shopper, user.id).map_err(db_error)?;
     }
@@ -247,7 +247,7 @@ pub async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Resu
 
 pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
     if let Some(token) = session_token(&headers) {
-        let conn = app.db.lock().expect("db lock");
+        let conn = app.conn()?;
         conn.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(&token)])
             .map_err(db_error)?;
     }
@@ -255,9 +255,9 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<i
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))))
 }
 
-pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Value> {
-    let conn = app.db.lock().expect("db lock");
-    Json(json!({ "user": session_user(&conn, &headers) }))
+pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let conn = app.conn()?;
+    Ok(Json(json!({ "user": session_user(&conn, &headers)? })))
 }
 
 /// Creates the first admin from CUSTOMIZE_ADMIN_EMAIL / CUSTOMIZE_ADMIN_PASSWORD when no admin exists.

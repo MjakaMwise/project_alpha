@@ -10,6 +10,7 @@ crate-type = ["rlib", "cdylib"]
 jni = { version = "0.21.1", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+tokio = { version = "1", features = ["signal", "time"] }
 sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 
 [dependencies]

@@ -1,6 +1,8 @@
 // SQLite storage: users, sessions, shops, their products and shopper activity.
 use crate::{Product, Shopper};
 use crate::database::{Connection, params};
+#[cfg(not(target_os = "android"))]
+use crate::database::Database;
 use rusqlite::OptionalExtension;
 use std::{collections::HashMap, fs, io, path::Path};
 
@@ -115,6 +117,11 @@ fn seed_catalog(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>>
     }
     let catalog: Vec<Product> = serde_json::from_str(include_str!("catalog.json"))?;
     let tx = conn.transaction()?;
+    // Two servers may start on one empty database at the same moment.
+    tx.take_turns("seed")?;
+    if meta(&tx, "seeded")? {
+        return Ok(());
+    }
     tx.execute(
         "INSERT OR IGNORE INTO shops (name, slug, description, status, created_at) VALUES ('CASINI', 'casini', 'The original Customize botanical collection.', 'active', ?1)",
         [now()],
@@ -242,10 +249,12 @@ pub fn adopt_shopper(conn: &Connection, anonymous: &str, user_id: i64) -> rusqli
 
 /// Opens the central server database. A configured connection must never fall back to SQLite.
 #[cfg(not(target_os = "android"))]
-pub fn open_postgres(url: &str) -> Result<Connection, Box<dyn std::error::Error>> {
-    let mut conn = Connection::postgres(url)?;
+pub fn open_postgres(url: &str) -> Result<Database, Box<dyn std::error::Error>> {
+    let db = Database::postgres(url)?;
+    let mut conn = db.get()?;
     // Schema is installed explicitly by the migration, never by an application request.
     let _: i64 = conn.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0))?;
     seed_catalog(&mut conn)?;
-    Ok(conn)
+    drop(conn);
+    Ok(db)
 }
