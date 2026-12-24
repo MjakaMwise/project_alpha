@@ -145,11 +145,12 @@ function noteCartRoom(product) {
   try { localStorage.setItem('customize-cart-rooms', JSON.stringify(cartRooms)); } catch {}
 }
 
-function clearCart() {
-  cartRooms = {};
-  try { localStorage.setItem('customize-cart-rooms', '{}'); } catch {}
+function setCart(lines, rooms) {
+  cartRooms = rooms;
+  try { localStorage.setItem('customize-cart-rooms', JSON.stringify(rooms)); } catch {}
   shoppingCart.clear();
-  localStorage.setItem('customize-cart', '{}');
+  for (const [id, quantity] of lines) shoppingCart.set(id, quantity);
+  localStorage.setItem('customize-cart', JSON.stringify(Object.fromEntries(shoppingCart)));
   updateCartCount();
 }
 
@@ -171,9 +172,21 @@ function field(labelText, input, hint) {
   return label;
 }
 
+// How an order is paid, in one line.
+function payLine(order) {
+  const { method, mpesa } = order.payment;
+  if (method === 'on_delivery') return 'Pay ' + money(order.total) + ' when it is delivered.';
+  if (!mpesa) return '';
+  return 'Pay ' + money(order.total) + ' by M-Pesa to ' + mpesa.kind + ' ' + mpesa.number +
+    (mpesa.account ? ', account ' + mpesa.account : '') + (mpesa.name ? ' (' + mpesa.name + ')' : '') + '.';
+}
+
 function openCheckout() {
   const lines = cartLines();
   if (!lines.length) return;
+  // In the walkthrough everything is checked as usual, but nothing is ordered.
+  const practice = wtState.on;
+  const demo = !practice && !window.customizeServer;
   const orderId = crypto.randomUUID();
   const total = lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0);
   const summary = element('div', 'order-lines');
@@ -192,7 +205,7 @@ function openCheckout() {
   // Delivery details, remembered on this device for next time.
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('customize-delivery') || '{}'); } catch {}
-  if (wtState.on && !saved.phone) saved = { name: 'Demo shopper', phone: '0700 000 000', address: 'Demo street, Nairobi' };
+  if (practice && !saved.phone) saved = { name: 'Practice shopper', phone: '0700 000 000', address: 'Practice street, Nairobi' };
   const input = (name, type, value, attrs = {}) => {
     const control = element(type === 'textarea' ? 'textarea' : 'input');
     if (type !== 'textarea') control.type = type;
@@ -212,7 +225,7 @@ function openCheckout() {
 
   const feedback = element('p');
   feedback.setAttribute('role', 'status');
-  const confirm = button('Place demo order · ' + money(total), 'primary', async () => {
+  const confirm = button('Place ' + (practice ? 'practice order' : demo ? 'demo order' : 'order') + ' · ' + money(total), 'primary', async () => {
     const delivery = { name: name.value.trim(), phone: phone.value.trim(), address: address.value.trim(), note: note.value.trim() };
     const digits = delivery.phone.replace(/\D/g, '').length;
     const problem = !delivery.name ? [name, 'Enter the name for the delivery.']
@@ -226,26 +239,34 @@ function openCheckout() {
     confirm.disabled = true;
     feedback.textContent = 'Placing your order…';
     try {
-      await record({
-        kind: 'cart_order', order_id: orderId, delivery,
+      const { placed = [] } = await record({
+        kind: 'cart_order', order_id: orderId, delivery, practice,
         items: lines.map(({ product, quantity }) => ({ product_id: product.id, quantity })),
       });
-      try { localStorage.setItem('customize-delivery', JSON.stringify({ name: delivery.name, phone: delivery.phone, address: delivery.address })); } catch {}
-      clearCart();
-      let placed = null;
-      if (window.customizeServer) {
-        try { placed = (await orderApi('mine')).orders.find((order) => order.ref === orderId) || null; } catch {}
+      if (practice) {
+        // The cart is what it was before the walkthrough.
+        setCart(wtState.cart, wtState.cartRooms);
+        wtState.practised = true;
+      } else {
+        try { localStorage.setItem('customize-delivery', JSON.stringify({ name: delivery.name, phone: delivery.phone, address: delivery.address })); } catch {}
+        setCart([], {});
       }
+      const recap = lines.length + (lines.length === 1 ? ' item' : ' items') + ' · ' + money(total) + ' · delivery to ' + delivery.address;
       dialog(
-        'Order placed',
-        element('p', 'order-number', placed ? placed.number : 'Reference ' + orderId.slice(0, 8).toUpperCase()),
-        element('p', '', lines.length + (lines.length === 1 ? ' item' : ' items') + ' · ' + money(total) + ' · delivery to ' + delivery.address),
-        element('p', 'checkout-note', placed ? 'Track it any time under Account › My orders. This is a demo: no payment is taken.' : 'This is a demo: no payment is taken.'),
+        practice ? 'Practice complete' : 'Order placed',
+        // Every shop in the cart gets an order of its own.
+        ...placed.flatMap((order) => [
+          element('p', 'order-number', order.number),
+          element('p', '', [placed.length > 1 ? order.shop?.name : '', payLine(order)].filter(Boolean).join(': ')),
+        ]),
+        ...(demo ? [element('p', 'order-number', 'Reference ' + orderId.slice(0, 8).toUpperCase())] : []),
+        element('p', '', recap),
+        element('p', 'checkout-note', practice ? 'This was practice: nothing was ordered and nothing is paid.' : demo ? 'This is a demo: no payment is taken.' : 'Track it any time under Account › My orders.'),
         ...(activeRoom ? [button('Back to your space', 'primary', () => {
           modal.close();
           openRoom(activeRoom, null, angleIndex, true);
         })] : []),
-        ...(placed ? [button('Track this order', activeRoom ? 'quiet' : 'primary', () => openOrder(placed))] : []),
+        ...(placed.length === 1 ? [button('Track this order', activeRoom ? 'quiet' : 'primary', () => openOrder(placed[0]))] : []),
         button('Continue exploring', 'quiet', () => {
           modal.close();
           showPage('shop');
@@ -258,7 +279,7 @@ function openCheckout() {
     }
   });
   form.addEventListener('submit', (event) => { event.preventDefault(); confirm.click(); });
-  dialog('Checkout', summary, form, element('p', 'checkout-note', 'Demo checkout: no payment is taken.'), confirm, feedback);
+  dialog('Checkout', summary, form, element('p', 'checkout-note', practice ? 'Practice: nothing is ordered and nothing is paid.' : demo ? 'Demo checkout: no payment is taken.' : 'You pay the shop directly. Your order shows how.'), confirm, feedback);
 }
 
 /* ---------- order tracking ---------- */
@@ -1866,7 +1887,7 @@ const tourSteps = [
   { target: () => get('nav-rooms'), title: 'Your spaces',
     text: 'Choose a sample space or record your own. Tap your space to place plants, then drag to move or resize them.' },
   { target: () => get('nav-cart'), title: 'Add the whole space at once',
-    text: 'In a space, Add all to cart puts everything you placed into the cart. Checkout is a demo.' },
+    text: 'In a space, Add all to cart puts everything you placed into the cart. Check out orders it all at once.' },
 ];
 let tourEl;
 function endTour() {
@@ -1967,9 +1988,9 @@ const wtSteps = [
     target: () => get('room-cart-add'), done: () => currentPage === 'cart' },
   { title: 'Check out', text: 'Tap Check out.',
     target: () => document.querySelector('.cart-checkout'), done: () => modal.open },
-  { title: 'Place the demo order', text: 'Tap Place demo order. No payment is taken.',
-    enter: () => { wtState.base.orders = profile.orders.length; },
-    target: () => wtByText('#modal button', 'Place demo order'), done: () => profile.orders.length > wtState.base.orders },
+  { title: 'Place a practice order', text: 'Tap Place practice order. Nothing is really ordered or paid.',
+    enter: () => { wtState.practised = false; },
+    target: () => wtByText('#modal button', 'Place practice order'), done: () => wtState.practised },
   { title: 'Back to your space', text: 'Tap Back to your space to see where it all ended up.',
     target: () => wtByText('#modal button', 'Back to your space'), done: () => currentPage === 'preview' && !modal.open },
   { title: 'You can do it all', text: 'You picked a plant, placed it, resized, copied, moved, swapped and removed plants, and ordered. You are ready to shop.', final: true },
@@ -2099,6 +2120,8 @@ function wtTick() {
 function startWalkthrough() {
   if (wtState.on) return;
   wtState.on = true;
+  wtState.cart = [...shoppingCart];
+  wtState.cartRooms = { ...cartRooms };
   const root = element('div', 'wt');
   root.setAttribute('role', 'dialog');
   root.setAttribute('aria-label', 'Hands-on walkthrough');

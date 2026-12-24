@@ -377,7 +377,7 @@
         el('td', { text: line.shop_name || '—' }), el('td', { text: String(line.quantity) }), el('td', { text: money(line.price * line.quantity) })))));
     const history = el('ul', { class: 'history' }, ...order.events.map((event) => el('li', {},
       el('span', { class: 'status ' + event.status, text: statusNames[event.status] }),
-      el('span', {}, el('span', { text: stamp(event.at) + ' · ' + (event.actor.startsWith('admin:') ? event.actor.slice(6) : event.actor) }), event.note ? el('small', { text: ' — ' + event.note }) : null))));
+      el('span', {}, el('span', { text: stamp(event.at) + ' · ' + event.actor.replace(/^(admin|shop):/, '') }), event.note ? el('small', { text: ' — ' + event.note }) : null))));
     $('order-detail').replaceChildren(el('div', { class: 'detail-grid' }, summary, customer, delivery), el('div', { class: 'table-wrap' }, items), el('h3', { text: 'History' }), history);
     const form = $('order-form');
     formError(form, '');

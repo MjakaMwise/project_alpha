@@ -51,12 +51,6 @@
       product(a.product_id);
       s.saved = s.saved.filter((id) => id !== a.product_id);
       if (a.saved) s.saved.push(a.product_id);
-    } else if (a.kind === 'demo_order') {
-      const price = product(a.product_id).price;
-      if (!validId(a.order_id)) throw fail(400, 'Invalid order reference.');
-      const old = s.orders.find((o) => o.id === a.order_id);
-      if (old) { if (old.product_id !== a.product_id || (old.items && old.items.length)) throw fail(409, 'Order reference already used.'); }
-      else s.orders.push({ id: a.order_id, product_id: a.product_id, amount: price });
     } else if (a.kind === 'cart_order') {
       if (!validId(a.order_id)) throw fail(400, 'Invalid order reference.');
       if (!a.items || !a.items.length || a.items.length > 20) throw fail(400, 'Your cart is empty.');
@@ -69,7 +63,7 @@
       }
       const old = s.orders.find((o) => o.id === a.order_id);
       if (old) { if (JSON.stringify(old.items) !== JSON.stringify(merged)) throw fail(409, 'Order reference already used.'); }
-      else s.orders.push({ id: a.order_id, product_id: merged[0].product_id, amount: merged.reduce((t, l) => t + product(l.product_id).price * l.quantity, 0), items: merged });
+      else if (!a.practice) s.orders.push({ id: a.order_id, product_id: merged[0].product_id, amount: merged.reduce((t, l) => t + product(l.product_id).price * l.quantity, 0), items: merged });
     } else throw fail(400, 'Unknown activity.');
   }
 
