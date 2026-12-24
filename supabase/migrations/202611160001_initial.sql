@@ -2,7 +2,7 @@
 -- Apply with a database-owner connection, never from browser code.
 BEGIN;
 CREATE SCHEMA IF NOT EXISTS customize;
-REVOKE ALL ON SCHEMA customize FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON SCHEMA customize FROM PUBLIC;
 SET LOCAL search_path TO customize;
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -86,24 +86,20 @@ CREATE INDEX IF NOT EXISTS products_shop_id ON products(shop_id, position);
 CREATE INDEX IF NOT EXISTS orders_user_id ON orders(user_id);
 CREATE INDEX IF NOT EXISTS order_items_order_id ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS order_events_order_id ON order_events(order_id);
--- Backend-only tables: browser API roles have no direct access.
-ALTER TABLE customize.meta ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.meta FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.users ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.users FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.sessions ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.sessions FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.shops ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.shops FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.products ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.products FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.shoppers ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.shoppers FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.orders ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.orders FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.order_items ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.order_items FROM PUBLIC, anon, authenticated;
-ALTER TABLE customize.order_events ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE customize.order_events FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA customize FROM PUBLIC, anon, authenticated;
+-- Backend-only tables: nobody but the owner has direct access. The browser roles of Supabase
+-- do not exist on a plain PostgreSQL server.
+DO $$
+DECLARE item text;
+BEGIN
+    FOR item IN SELECT tablename FROM pg_tables WHERE schemaname = 'customize' LOOP
+        EXECUTE format('ALTER TABLE customize.%I ENABLE ROW LEVEL SECURITY', item);
+    END LOOP;
+    REVOKE ALL ON ALL TABLES IN SCHEMA customize FROM PUBLIC;
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA customize FROM PUBLIC;
+    FOR item IN SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated') LOOP
+        EXECUTE format('REVOKE ALL ON SCHEMA customize FROM %I', item);
+        EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA customize FROM %I', item);
+        EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA customize FROM %I', item);
+    END LOOP;
+END $$;
 COMMIT;
