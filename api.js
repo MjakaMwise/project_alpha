@@ -70,10 +70,13 @@
   // Signing in (auth.html) also switches to the server, so saves and orders follow the account.
   let stored = {};
   try { stored = { backend: localStorage.getItem('customize-backend'), session: localStorage.getItem('customize-session') }; } catch {}
-  const useServer = 'server' in document.documentElement.dataset || /[?&]backend=server/.test(location.search) || stored.backend === 'server' || stored.session === '1';
+  const shopServer = 'server' in document.documentElement.dataset;
+  const useServer = shopServer || /[?&]backend=server/.test(location.search) || stored.backend === 'server' || stored.session === '1';
 
   // Order tracking and accounts need the server; pages check this before calling them.
   window.customizeServer = useServer;
+  // Without the server of a shop an order reaches nobody, and the pages say so.
+  window.customizeDemo = !shopServer;
 
   const post = (body) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 

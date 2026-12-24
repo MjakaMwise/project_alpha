@@ -186,7 +186,7 @@ function openCheckout() {
   if (!lines.length) return;
   // In the walkthrough everything is checked as usual, but nothing is ordered.
   const practice = wtState.on;
-  const demo = !practice && !window.customizeServer;
+  const demo = !practice && window.customizeDemo;
   const orderId = crypto.randomUUID();
   const total = lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0);
   const summary = element('div', 'order-lines');
@@ -257,9 +257,9 @@ function openCheckout() {
         // Every shop in the cart gets an order of its own.
         ...placed.flatMap((order) => [
           element('p', 'order-number', order.number),
-          element('p', '', [placed.length > 1 ? order.shop?.name : '', payLine(order)].filter(Boolean).join(': ')),
+          element('p', '', [placed.length > 1 ? order.shop?.name : '', demo ? '' : payLine(order)].filter(Boolean).join(': ')),
         ]),
-        ...(demo ? [element('p', 'order-number', 'Reference ' + orderId.slice(0, 8).toUpperCase())] : []),
+        ...(demo && !placed.length ? [element('p', 'order-number', 'Reference ' + orderId.slice(0, 8).toUpperCase())] : []),
         element('p', '', recap),
         element('p', 'checkout-note', practice ? 'This was practice: nothing was ordered and nothing is paid.' : demo ? 'This is a demo: no payment is taken.' : 'Track it any time under Account › My orders.'),
         ...(activeRoom ? [button('Back to your space', 'primary', () => {
