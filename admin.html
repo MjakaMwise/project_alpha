@@ -13,7 +13,7 @@
     <a class="brand" href="./"><span class="botanical-mark" aria-hidden="true"><i></i></span>Customize</a>
     <nav>
       <span id="who"></span>
-      <a href="./?backend=server">Shop</a>
+      <a href="./">Shop</a>
       <button id="logout" class="small" type="button" hidden>Log out</button>
     </nav>
   </header>
@@ -103,7 +103,7 @@
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Name</th><th>Email</th><th>Role</th><th class="hide-narrow">Joined</th></tr></thead>
+              <thead><tr><th>Name</th><th>Email</th><th>Role</th><th class="hide-narrow">Joined</th><th><span hidden>Actions</span></th></tr></thead>
               <tbody id="user-rows"></tbody>
             </table>
           </div>
@@ -179,6 +179,18 @@
       <div class="form-actions">
         <button value="cancel" type="submit">Cancel</button>
         <button id="confirm-yes" class="primary" value="yes" type="submit">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="link-dialog" aria-labelledby="link-title">
+    <form method="dialog">
+      <h2 id="link-title">Link for a new password</h2>
+      <p id="link-text" class="hint"></p>
+      <label>Link<input id="link-address" readonly></label>
+      <div class="form-actions">
+        <button type="submit">Close</button>
+        <button id="link-copy" class="primary" type="button">Copy link</button>
       </div>
     </form>
   </dialog>

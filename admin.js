@@ -291,7 +291,7 @@
     try { users = (await api('admin/users' + (q ? '?q=' + encodeURIComponent(q) : ''))).users; } catch (error) { return toast(error.message); }
     const rows = $('user-rows');
     if (!users.length) {
-      rows.replaceChildren(el('tr', {}, el('td', { colspan: 4, class: 'empty', text: 'No users match.' })));
+      rows.replaceChildren(el('tr', {}, el('td', { colspan: 5, class: 'empty', text: 'No users match.' })));
       return;
     }
     rows.replaceChildren(...users.map((user) => {
@@ -313,9 +313,30 @@
         el('td', { text: user.email }),
         el('td', {}, select),
         el('td', { class: 'hide-narrow', text: date(user.created_at) }),
+        el('td', {}, el('button', { class: 'small', type: 'button', text: 'New password', onclick: () => makeLink(user) })),
       );
     }));
   }
+
+  // There is no mail service: the admin sends the link to the person, for example by WhatsApp.
+  async function makeLink(user) {
+    try {
+      const { path } = await api('admin/users/' + user.id + '/reset-link', { method: 'POST' });
+      $('link-text').textContent = 'Send this link to ' + user.name + ' (' + user.email + '). It works once, within 24 hours. ' +
+        'Make sure you know who is asking: whoever opens it gets into this account.';
+      $('link-address').value = new URL('.' + path, location.href).href;
+      $('link-copy').textContent = 'Copy link';
+      $('link-dialog').showModal();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+  $('link-copy').addEventListener('click', async () => {
+    let copied = true;
+    $('link-address').select();
+    try { await navigator.clipboard.writeText($('link-address').value); } catch { copied = document.execCommand('copy'); }
+    $('link-copy').textContent = copied ? 'Copied' : 'Copy the link by hand';
+  });
 
   /* ---------- orders ---------- */
 

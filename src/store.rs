@@ -167,6 +167,15 @@ pub fn open(db_path: &Path, legacy_json: &Path) -> Result<Connection, Box<dyn st
     Ok(conn)
 }
 
+/// Copies a data file as it is at this moment, also while a shop is using it.
+pub fn copy(from: &Path, to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let to = to.to_str().ok_or("Use a folder name without unusual characters.")?;
+    let conn = rusqlite::Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute("VACUUM INTO ?1", [to])?;
+    Ok(())
+}
+
 pub fn meta(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
     Ok(conn
         .query_row("SELECT 1 FROM meta WHERE key = ?1", [key], |_| Ok(()))

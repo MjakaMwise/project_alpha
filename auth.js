@@ -1,10 +1,18 @@
 'use strict';
-// Log in / create account. Talks to the Rust server's /api/auth endpoints; the session is an httpOnly cookie.
+// Log in, create an account, or choose a new password with a link from the shop (auth.html#reset=...).
+// Talks to the Rust server's /api/auth endpoints; the session is an httpOnly cookie.
 (function () {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
   const message = $('auth-message');
   const next = params.get('next') === 'admin' ? 'admin.html' : './';
+
+  const offline = 'Could not reach the shop. Check your connection and try again.';
+  function fail(text) {
+    message.textContent = text;
+    message.className = 'message';
+    message.hidden = false;
+  }
 
   function show(mode) {
     const signup = mode === 'signup';
@@ -19,13 +27,39 @@
   }
   $('tab-login').addEventListener('click', () => show('login'));
   $('tab-signup').addEventListener('click', () => show('signup'));
-  show(params.get('mode') === 'signup' ? 'signup' : 'login');
 
-  function fail(text) {
-    message.textContent = text;
-    message.className = 'message';
-    message.hidden = false;
+  const post = (path, data) => fetch('api/auth/' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+
+  // Someone opened a link for a new password: say whose it is, or that it no longer works.
+  let token = null;
+  async function openLink() {
+    token = new URLSearchParams(location.hash.slice(1)).get('reset');
+    $('auth-tabs').hidden = Boolean(token);
+    $('reset-form').hidden = true;
+    if (!token) return show(params.get('mode') === 'signup' ? 'signup' : 'login');
+    $('login-form').hidden = $('signup-form').hidden = message.hidden = true;
+    $('auth-title').textContent = 'Choose a new password';
+    document.title = 'New password · Customize';
+    try {
+      const response = await post('reset/check', { token });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        $('auth-tabs').hidden = false;
+        return fail(body.error || 'Something went wrong. Try again.');
+      }
+      $('reset-for').textContent = 'For ' + body.name + ' (' + body.email + ').';
+      $('reset-form').hidden = false;
+      $('reset-form').password.focus();
+    } catch {
+      fail(offline);
+    }
   }
+  addEventListener('hashchange', openLink);
+  openLink();
 
   async function submit(form, path) {
     message.hidden = true;
@@ -33,15 +67,12 @@
     for (const input of form.querySelectorAll('input')) {
       if (!input.value.trim()) { input.focus(); return fail('Fill in every field.'); }
     }
-    if (path === 'signup' && data.password.length < 8) return fail('Use a password of at least 8 characters.');
+    if (path !== 'login' && data.password.length < 8) return fail('Use a password of at least 8 characters.');
+    if (path === 'reset') data.token = token;
     const send = form.querySelector('button[type="submit"]');
     send.disabled = true;
     try {
-      const response = await fetch('api/auth/' + path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
+      const response = await post(path, data);
       const body = await response.json().catch(() => ({}));
       if (!response.ok) return fail(body.error || 'Something went wrong. Try again.');
       try {
@@ -51,11 +82,12 @@
       } catch {}
       location.href = next;
     } catch {
-      fail('Could not reach the Customize server. Accounts need the server running (./dev.sh -w).');
+      fail(offline);
     } finally {
       send.disabled = false;
     }
   }
   $('login-form').addEventListener('submit', (event) => { event.preventDefault(); submit(event.target, 'login'); });
   $('signup-form').addEventListener('submit', (event) => { event.preventDefault(); submit(event.target, 'signup'); });
+  $('reset-form').addEventListener('submit', (event) => { event.preventDefault(); submit(event.target, 'reset'); });
 })();

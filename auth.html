@@ -16,7 +16,7 @@
   <main class="auth">
     <section class="auth-card" aria-labelledby="auth-title">
       <h1 id="auth-title">Welcome back</h1>
-      <div class="tabs" role="tablist" aria-label="Account">
+      <div id="auth-tabs" class="tabs" role="tablist" aria-label="Account">
         <button type="button" role="tab" id="tab-login" aria-controls="login-form" aria-selected="true">Log in</button>
         <button type="button" role="tab" id="tab-signup" aria-controls="signup-form" aria-selected="false">Create account</button>
       </div>
@@ -24,6 +24,7 @@
       <form id="login-form" role="tabpanel" aria-labelledby="tab-login" novalidate>
         <label>Email<input name="email" type="email" autocomplete="email" required maxlength="254"></label>
         <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <p class="hint">Forgot your password? Ask the shop for a link to choose a new one.</p>
         <button class="primary" type="submit">Log in</button>
       </form>
       <form id="signup-form" role="tabpanel" aria-labelledby="tab-signup" novalidate hidden>
@@ -32,6 +33,12 @@
         <label>Password<input name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
         <p class="hint">At least 8 characters. Your saves and orders on this device move into your account.</p>
         <button class="primary" type="submit">Create account</button>
+      </form>
+      <form id="reset-form" aria-labelledby="auth-title" novalidate hidden>
+        <p id="reset-for" class="hint"></p>
+        <label>New password<input name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
+        <p class="hint">At least 8 characters. Your other devices will have to log in again.</p>
+        <button class="primary" type="submit">Save and log in</button>
       </form>
       <p class="auth-foot">by CASINI</p>
     </section>

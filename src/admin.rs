@@ -3,7 +3,7 @@
 // for them.
 use crate::{
     ApiError, App, Product,
-    auth::{ROLES, Staff, User, db_error, random_token, require_admin, require_staff},
+    auth::{self, ROLES, Staff, User, db_error, random_token, require_admin, require_staff},
     checkout::{PAYMENT_COLUMNS, Payments},
     error, store,
 };
@@ -499,6 +499,22 @@ pub async fn update_user(State(app): State<Arc<App>>, headers: HeaderMap, Path(i
         .map_err(db_error)?;
     conn.commit().map_err(db_error)?;
     Ok(Json(json!(user)))
+}
+
+/// A link for someone who forgot their password. The admin sends it to them, for example by
+/// WhatsApp, after making sure who is asking.
+pub async fn reset_link(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
+    let mut db = app.conn()?;
+    let conn = db.transaction().map_err(db_error)?;
+    require_admin(&conn, &headers)?;
+    let user = conn
+        .query_row("SELECT id, name, email, role, created_at FROM users WHERE id = ?1", [id], User::from_row)
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| not_found("User not found."))?;
+    let (path, expires_at) = auth::reset_link(&conn, id).map_err(db_error)?;
+    conn.commit().map_err(db_error)?;
+    Ok(Json(json!({ "path": path, "expires_at": expires_at, "user": user })))
 }
 
 /* ---------- product images ---------- */

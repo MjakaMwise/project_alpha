@@ -35,6 +35,11 @@ fn every_product_has_a_real_height() {
 }
 
 #[test]
+fn the_shop_page_knows_that_a_server_delivered_it() {
+    assert!(showroom().contains("<html data-server lang="));
+}
+
+#[test]
 fn new_shopper_sees_catalog_order() {
     let app = test_app();
     let view = catalog_view(&app, &Shopper::default());

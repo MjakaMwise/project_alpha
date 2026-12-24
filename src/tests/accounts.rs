@@ -112,3 +112,88 @@ async fn sign_in_tries_are_limited_per_person_per_account_and_per_address() {
     assert_eq!(login(&[("peer", "203.0.113.80")], wrong_login("person51@example.com")).await, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(login(&[("peer", "203.0.113.81")], wrong_login("person51@example.com")).await, StatusCode::UNAUTHORIZED);
 }
+
+/// Makes a link for this account and returns its token.
+async fn reset_token(admin: &mut Browser, user: i64) -> String {
+    let (status, link) = admin.post(&format!("/api/admin/users/{user}/reset-link"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{link}");
+    link["path"].as_str().unwrap().strip_prefix("/auth.html#reset=").expect("the token stays in the browser").to_string()
+}
+
+#[tokio::test]
+async fn an_admin_makes_a_link_for_a_new_password() {
+    let server = server("reset");
+    let mut admin = Browser::admin(&server).await;
+    let mut phone = Browser::new(&server);
+    phone.sign_up("amani@example.com").await;
+    phone.place("order-ref-0001").await;
+    // Only admins make links.
+    assert_eq!(phone.post("/api/admin/users/1/reset-link", json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(Browser::new(&server).post("/api/admin/users/2/reset-link", json!({})).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(admin.post("/api/admin/users/99/reset-link", json!({})).await.0, StatusCode::NOT_FOUND);
+
+    let first = reset_token(&mut admin, 2).await;
+    let token = reset_token(&mut admin, 2).await;
+    let mut laptop = Browser::new(&server);
+    assert_eq!(laptop.post("/api/auth/reset/check", json!({"token": first})).await.0, StatusCode::GONE, "a new link replaces the one before");
+    let (_, whose) = laptop.post("/api/auth/reset/check", json!({"token": token})).await;
+    assert_eq!(whose["email"], "amani@example.com");
+    assert_eq!(laptop.post("/api/auth/reset", json!({"token": token, "password": "short"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(laptop.post("/api/auth/reset", json!({"token": "wrong", "password": "new-password"})).await.0, StatusCode::GONE);
+
+    // Locked out after too many tries: the link opens the account again.
+    for _ in 0..6 {
+        laptop.post("/api/auth/login", json!({"email": "amani@example.com", "password": "not-this-one"})).await;
+    }
+    let (status, body) = laptop.post("/api/auth/reset", json!({"token": token, "password": "new-password"})).await;
+    assert_eq!((status, body["user"]["email"].as_str()), (StatusCode::OK, Some("amani@example.com")));
+    assert_eq!(laptop.orders().await.len(), 1, "signed in, with everything that was there");
+    assert!(phone.get("/api/auth/me").await["user"].is_null(), "every other device has to log in again");
+    laptop.log_in("amani@example.com", "new-password").await;
+    let (status, _) = laptop.post("/api/auth/login", json!({"email": "amani@example.com", "password": "green-leaves"})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Once is enough.
+    assert_eq!(laptop.post("/api/auth/reset", json!({"token": token, "password": "another-password"})).await.0, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn a_link_for_a_new_password_works_once_and_for_one_day() {
+    let server = server("reset-once");
+    let mut admin = Browser::admin(&server).await;
+    let mut shopper = Browser::new(&server);
+    shopper.sign_up("amani@example.com").await;
+    let token = reset_token(&mut admin, 2).await;
+    let mut both = Vec::new();
+    for n in 0..4 {
+        let (mut browser, token) = (Browser::new(&server), token.clone());
+        both.push(tokio::spawn(async move { browser.post("/api/auth/reset", json!({"token": token, "password": format!("new-password-{n}")})).await.0 }));
+    }
+    let mut worked = 0;
+    for one in both {
+        worked += usize::from(one.await.unwrap() == StatusCode::OK);
+    }
+    assert_eq!(worked, 1);
+
+    let token = reset_token(&mut admin, 2).await;
+    server.database().get().unwrap().execute("UPDATE password_resets SET expires_at = ?1", [store::now()]).unwrap();
+    let (status, _) = shopper.post("/api/auth/reset", json!({"token": token, "password": "new-password"})).await;
+    assert_eq!(status, StatusCode::GONE);
+    // The data holds no link that works.
+    let token = reset_token(&mut admin, 2).await;
+    let kept: String = server.database().get().unwrap().query_row("SELECT token_hash FROM password_resets", [], |r| r.get(0)).unwrap();
+    assert_ne!(kept, token);
+}
+
+#[tokio::test]
+async fn an_admin_who_is_locked_out_gets_a_link_on_the_server() {
+    let server = server("reset-command");
+    let mut settings = Server::settings(&server.dir, server.postgres.as_deref());
+    settings.public_url = Some("https://shop.example.com".into());
+    let link = crate::reset_link(settings, " Admin@Example.com ").expect("link");
+    let token = link.strip_prefix("https://shop.example.com/auth.html#reset=").expect("whole address");
+    let mut admin = Browser::new(&server);
+    let (status, _) = admin.post("/api/auth/reset", json!({"token": token, "password": "a-new-admin-password"})).await;
+    assert_eq!(status, StatusCode::OK);
+    admin.get("/api/admin/users").await;
+    assert!(crate::reset_link(Server::settings(&server.dir, server.postgres.as_deref()), "nobody@example.com").is_err());
+}

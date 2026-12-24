@@ -127,6 +127,30 @@ fn an_upgrade_happens_completely_or_not_at_all() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_backup_made_while_the_shop_runs_can_be_opened_again() {
+    let dir = empty_dir("backup");
+    let server = Server::open(dir, None);
+    let mut admin = Browser::admin(&server).await;
+    let mut guest = Browser::new(&server);
+    guest.place("order-ref-0001").await;
+    std::fs::create_dir_all(server.dir.join("uploads")).unwrap();
+    std::fs::write(server.dir.join("uploads/plant.png"), b"picture").unwrap();
+    let copy = empty_dir("backup-copy");
+    crate::backup(Server::settings(&server.dir, None), &copy).expect("backup");
+    assert!(crate::backup(Server::settings(&server.dir, None), &copy).is_err(), "an earlier backup is never written over");
+    // What happens afterwards is not in the copy.
+    guest.place("order-ref-0002").await;
+    admin.put("/api/admin/products/orchid", json!({"name": "White Orchid", "type": "Plants", "price": 1, "height_cm": 48})).await;
+
+    let restored = Server::open(copy, None);
+    guest.router = restored.router.clone();
+    assert_eq!(guest.orders().await.len(), 1, "the browser is still known");
+    let (_, view) = guest.order("order-ref-0003", &[("orchid", 1)], json!({})).await;
+    assert_eq!((view["placed"][0]["number"].as_str(), view["placed"][0]["total"].as_i64()), (Some("CU-000002"), Some(4200)));
+    assert_eq!(std::fs::read(restored.dir.join("uploads/plant.png")).unwrap(), b"picture");
+}
+
 /* ---------- PostgreSQL ---------- */
 
 #[tokio::test]

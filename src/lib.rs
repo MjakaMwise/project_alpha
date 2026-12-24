@@ -4,16 +4,17 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post, put},
 };
 use crate::database::{Database, Lease};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     net::SocketAddr,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tower_http::services::{ServeDir, ServeFile};
@@ -314,22 +315,64 @@ impl Settings {
                 .zip(std::env::var("CUSTOMIZE_ADMIN_PASSWORD").ok().filter(|password| !password.is_empty())),
             // Set but empty stays visible: it is a mistake, not a wish for the local file.
             database_url: std::env::var("CUSTOMIZE_DATABASE_URL").ok(),
-            public_url: get("CUSTOMIZE_PUBLIC_URL"),
+            public_url: get("CUSTOMIZE_PUBLIC_URL").map(|url| url.trim_end_matches('/').to_string()),
         }
+    }
+
+    /// Opens the records of the shop: PostgreSQL when it is set up, customize.db otherwise.
+    fn open(&self) -> Result<Database, Box<dyn std::error::Error>> {
+        #[cfg(not(target_os = "android"))]
+        match self.database_url.as_deref() {
+            Some(url) if !url.trim().is_empty() => return store::open_postgres(url),
+            Some(_) => return Err("CUSTOMIZE_DATABASE_URL is empty".into()),
+            None => {}
+        }
+        store::open(&self.data.join("customize.db"), &self.data.join("shoppers.json")).map(Database::sqlite)
     }
 }
 
+/// For an admin who forgot their own password: makes the link on the server itself.
+pub fn reset_link(settings: Settings, email: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let db = settings.open()?;
+    let mut conn = db.get()?;
+    let tx = conn.transaction()?;
+    let id: Option<i64> = tx
+        .query_row("SELECT id FROM users WHERE email = ?1", [email.trim().to_lowercase()], |r| r.get(0))
+        .optional()?;
+    let (path, _) = auth::reset_link(&tx, id.ok_or_else(|| format!("There is no account with the email {email}."))?)?;
+    tx.commit()?;
+    Ok(settings.public_url.unwrap_or_default() + &path)
+}
+
+/// Copies everything the shop keeps into a new folder, also while it is running.
+pub fn backup(settings: Settings, to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(to)?;
+    if settings.database_url.is_some() {
+        println!("The records of this shop are in PostgreSQL: copy those with pg_dump. This copies the uploaded images.");
+    } else {
+        store::copy(&settings.data.join("customize.db"), &to.join("customize.db"))?;
+    }
+    let (from, images) = (settings.data.join("uploads"), to.join("uploads"));
+    std::fs::create_dir_all(&images)?;
+    if from.is_dir() {
+        for image in std::fs::read_dir(from)? {
+            let image = image?;
+            std::fs::copy(image.path(), images.join(image.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The shop page. The mark tells api.js that orders go to a real shop. The server inside the Android
+/// app leaves it out: nobody would see the orders it keeps on the phone.
+fn showroom() -> String {
+    let page = include_str!("../index.html");
+    if cfg!(target_os = "android") { page.into() } else { page.replacen("<html", "<html data-server", 1) }
+}
+
 fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
-    let Settings { root, data, admin, database_url, public_url } = settings;
-    let local = || store::open(&data.join("customize.db"), &data.join("shoppers.json")).map(Database::sqlite);
-    #[cfg(not(target_os = "android"))]
-    let db = match database_url.as_deref() {
-        Some(url) if !url.trim().is_empty() => store::open_postgres(url)?,
-        Some(_) => return Err("CUSTOMIZE_DATABASE_URL is empty".into()),
-        None => local()?,
-    };
-    #[cfg(target_os = "android")]
-    let db = { let _ = database_url; local()? };
+    let db = settings.open()?;
+    let Settings { root, data, admin, public_url, .. } = settings;
     auth::ensure_admin(&*db.get()?, admin)?;
     let guest_secret = visitor::guest_secret(&*db.get()?)?;
     let uploads = data.join("uploads");
@@ -348,6 +391,8 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/reset", post(auth::reset))
+        .route("/api/auth/reset/check", post(auth::check_reset))
         .route("/api/admin/shops", get(admin::list_shops).post(admin::create_shop))
         .route("/api/admin/shops/{id}", put(admin::update_shop).delete(admin::delete_shop))
         .route("/api/admin/shops/{id}/payment", put(admin::update_payment))
@@ -363,13 +408,11 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         .route("/api/admin/orders/{id}/payment", put(orders::admin_payment))
         .route("/api/admin/users", get(admin::list_users))
         .route("/api/admin/users/{id}", put(admin::update_user))
+        .route("/api/admin/users/{id}/reset-link", post(admin::reset_link))
         .route("/api/admin/uploads", post(admin::upload).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(middleware::from_fn(on_its_own_thread));
     let mut router = Router::new()
-        .route(
-            "/",
-            get(|| async { axum::response::Html(include_str!("../index.html")) }),
-        )
+        .route("/", get(|| async { Html(showroom()) }))
         .merge(api)
         .route("/login", get(|| async { Redirect::to("/auth.html") }))
         .route("/signup", get(|| async { Redirect::to("/auth.html?mode=signup") }))

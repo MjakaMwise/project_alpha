@@ -1,5 +1,9 @@
-// Accounts and sessions: signup, login, logout, "who am I", and the first admin.
-use crate::{ApiError, App, error, limits::Origin, store, visitor};
+// Accounts and sessions: signup, login, logout, "who am I", new passwords, and the first admin.
+use crate::{
+    ApiError, App, error,
+    limits::{Origin, Rule},
+    store, visitor,
+};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::SaltString,
@@ -21,6 +25,8 @@ use tokio::sync::Semaphore;
 
 const COOKIE: &str = "customize_session";
 const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// A link for a new password works once, within a day.
+const RESET_SECONDS: i64 = 24 * 60 * 60;
 pub const ROLES: [&str; 3] = ["shopper", "shop_owner", "admin"];
 
 #[derive(Clone, Serialize)]
@@ -257,15 +263,20 @@ pub struct Login {
     password: String,
 }
 
+/// One person guessing, many addresses guessing one account, one address guessing many accounts.
+fn login_rules(email: &str, origin: &Origin) -> Vec<Rule> {
+    let mut rules = vec![(format!("login {email} from {}", origin.name()), 5), (format!("login {email}"), 30)];
+    rules.extend(origin.rule("login", 50));
+    rules
+}
+
 pub async fn login(State(app): State<Arc<App>>, headers: HeaderMap, origin: Origin, Json(body): Json<Login>) -> Result<impl IntoResponse, ApiError> {
     let email = body.email.trim().to_lowercase();
     let wrong = || error(StatusCode::UNAUTHORIZED, "Email or password is incorrect.");
     if !valid_email(&email) {
         return Err(wrong());
     }
-    // One person guessing, many addresses guessing one account, one address guessing many accounts.
-    let mut rules = vec![(format!("login {email} from {}", origin.name()), 5), (format!("login {email}"), 30)];
-    rules.extend(origin.rule("login", 50));
+    let rules = login_rules(&email, &origin);
     app.limits.attempt(&rules)?;
     let found = {
         let conn = app.conn()?;
@@ -306,6 +317,78 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<i
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let conn = app.conn()?;
     Ok(Json(json!({ "user": session_user(&conn, &headers)? })))
+}
+
+/* ---------- a new password by link ---------- */
+
+/// Makes a link with which an account gets a new password; an earlier link stops working. The token
+/// stands behind a #: browsers keep that part to themselves, so it appears in no server log.
+pub fn reset_link(tx: &Transaction, user_id: i64) -> rusqlite::Result<(String, i64)> {
+    let token = random_token(32);
+    let now = store::now();
+    tx.execute("DELETE FROM password_resets WHERE user_id = ?1 OR expires_at <= ?2", params![user_id, now])?;
+    tx.execute(
+        "INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
+        params![token_hash(&token), user_id, now + RESET_SECONDS],
+    )?;
+    Ok((format!("/auth.html#reset={token}"), now + RESET_SECONDS))
+}
+
+fn link_used() -> ApiError {
+    error(StatusCode::GONE, "This link has expired or was already used. Ask the shop for a new one.")
+}
+
+/// The account a link belongs to.
+fn reset_user(conn: &Connection, token: &str) -> Result<User, ApiError> {
+    conn.query_row(
+        "SELECT u.* FROM password_resets r JOIN users u ON u.id = r.user_id WHERE r.token_hash = ?1 AND r.expires_at > ?2",
+        params![token_hash(token), store::now()],
+        User::from_row,
+    )
+    .optional()
+    .map_err(db_error)?
+    .ok_or_else(link_used)
+}
+
+#[derive(Deserialize)]
+pub struct ResetLink {
+    token: String,
+}
+
+/// Tells the page whose password the link changes, before anything is typed.
+pub async fn check_reset(State(app): State<Arc<App>>, Json(body): Json<ResetLink>) -> Result<Json<Value>, ApiError> {
+    let conn = app.conn()?;
+    let user = reset_user(&conn, &body.token)?;
+    Ok(Json(json!({ "name": user.name, "email": user.email })))
+}
+
+#[derive(Deserialize)]
+pub struct Reset {
+    token: String,
+    password: String,
+}
+
+/// Sets the new password and signs in. Everywhere else this account has to log in again.
+pub async fn reset(State(app): State<Arc<App>>, headers: HeaderMap, origin: Origin, Json(body): Json<Reset>) -> Result<impl IntoResponse, ApiError> {
+    valid_password(&body.password)?;
+    reset_user(&*app.conn()?, &body.token)?;
+    let hash = one_of_a_few(|| hash_password(&body.password)).await;
+    let mut db = app.conn()?;
+    let conn = db.transaction().map_err(db_error)?;
+    let user = reset_user(&conn, &body.token)?;
+    // Of two requests with the same link only one gets here first.
+    if conn.execute("DELETE FROM password_resets WHERE token_hash = ?1", [token_hash(&body.token)]).map_err(db_error)? == 0 {
+        return Err(link_used());
+    }
+    conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![hash, user.id]).map_err(db_error)?;
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", [user.id]).map_err(db_error)?;
+    bring_guest_along(&app, &headers, &conn, &user)?;
+    let cookie = start_session(&app, &headers, &conn, user.id)?;
+    conn.commit().map_err(db_error)?;
+    for (key, _) in &login_rules(&user.email, &origin)[..2] {
+        app.limits.forget(key);
+    }
+    Ok(signed_in(cookie, user))
 }
 
 /// Creates the first admin from CUSTOMIZE_ADMIN_EMAIL / CUSTOMIZE_ADMIN_PASSWORD when no admin exists.
