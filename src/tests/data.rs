@@ -176,3 +176,51 @@ async fn many_requests_at_once_share_the_small_pool() {
         assert_eq!(answer.await.unwrap(), StatusCode::OK);
     }
 }
+
+#[tokio::test]
+#[ignore = "needs CUSTOMIZE_TEST_DATABASE_URL"]
+async fn the_import_tool_moves_a_shop_to_postgres() {
+    let postgres = postgres_database(&std::env::var("CUSTOMIZE_TEST_DATABASE_URL").unwrap(), "import");
+    let before = Server::open(empty_dir("import-tool"), None);
+    let mut admin = Browser::admin(&before).await;
+    second_shop(&mut admin, None).await;
+    set_stock(&before, "orchid", 5);
+    let mut guest = Browser::new(&before);
+    guest.place("order-ref-0001").await;
+    let mut amani = Browser::new(&before);
+    amani.sign_up("amani@example.com").await;
+    let details = json!({"name": "Wanjikũ O'Brien \\ 'test'", "phone": "0712 345 678", "address": "Line one\nLine two; DROP TABLE orders; --"});
+    amani.order("order-ref-0002", &[("kentia_palm", 2)], json!({"delivery": details})).await;
+
+    let import = |url: &str| {
+        let done = std::process::Command::new("python3")
+            .arg("scripts/import_sqlite.py")
+            .arg("--source")
+            .arg(before.dir.join("customize.db"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("CUSTOMIZE_DATABASE_URL", url)
+            .output()
+            .expect("python3");
+        (done.status.success(), String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr))
+    };
+    let (ok, text) = import(&postgres);
+    assert!(ok, "{text}");
+    let (ok, text) = import(&postgres);
+    assert!(!ok && text.contains("must be empty"), "{text}");
+    let (_, machine) = postgres.split_once('@').expect("an address with a user");
+    let (ok, text) = import(&format!("postgres://nobody:wrong@{machine}"));
+    assert!(!ok && text.contains("Nothing was imported"), "{text}");
+
+    // The same people go on in the same shop, without logging in again.
+    let after = Server::open(empty_dir("import-tool-after"), Some(postgres));
+    let old = [guest.orders().await, amani.orders().await];
+    for browser in [&mut guest, &mut amani, &mut admin] {
+        browser.router = after.router.clone();
+    }
+    assert_eq!([guest.orders().await, amani.orders().await], old);
+    assert_eq!(stock(&after, "orchid"), Some(3));
+    let (_, view) = guest.place("order-ref-0003").await;
+    assert_eq!(view["placed"][0]["number"], "CU-000003", "the numbers go on");
+    let (status, _) = admin.post("/api/admin/shops", json!({"name": "A third shop"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
