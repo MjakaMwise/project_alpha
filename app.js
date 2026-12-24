@@ -1991,7 +1991,7 @@ const wtSteps = [
   { title: 'Place a practice order', text: 'Tap Place practice order. Nothing is really ordered or paid.',
     enter: () => { wtState.practised = false; },
     target: () => wtByText('#modal button', 'Place practice order'), done: () => wtState.practised },
-  { title: 'Back to your space', text: 'Tap Back to your space to see where it all ended up.',
+  { title: 'Back to your space', text: 'That was practice: nothing was ordered. Tap Back to your space to see where it all ended up.',
     target: () => wtByText('#modal button', 'Back to your space'), done: () => currentPage === 'preview' && !modal.open },
   { title: 'You can do it all', text: 'You picked a plant, placed it, resized, copied, moved, swapped and removed plants, and ordered. You are ready to shop.', final: true },
 ];

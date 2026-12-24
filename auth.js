@@ -49,6 +49,7 @@
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         $('auth-tabs').hidden = false;
+        show('login');
         return fail(body.error || 'Something went wrong. Try again.');
       }
       $('reset-for').textContent = 'For ' + body.name + ' (' + body.email + ').';
