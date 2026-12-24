@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post, put},
@@ -423,15 +423,49 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
     for file in ["style.css", "app.js", "api.js", "auth.html", "auth.js", "admin.html", "admin.js", "pages.css"] {
         router = router.route_service(&format!("/{file}"), ServeFile::new(root.join(file)));
     }
-    Ok(router.with_state(app))
+    Ok(router.layer(middleware::from_fn(tell_browsers)).with_state(app))
 }
 
-pub async fn run(settings: Settings, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+/// Pages and scripts are asked for again each time, which costs nothing when they are unchanged: a
+/// new version of the shop reaches everybody at once. No other site may show the shop in a frame,
+/// and a file is what its name says.
+async fn tell_browsers(request: Request, next: Next) -> Response {
+    let picture = ["/assets/", "/uploads/"].iter().any(|folder| request.uri().path().starts_with(folder));
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if !picture {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+#[cfg(not(target_os = "android"))]
+pub async fn run(settings: Settings, address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
     let router = router(settings)?;
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
+    let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Customize is running at http://{}", listener.local_addr()?);
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(asked_to_stop())
+        .await?;
     Ok(())
+}
+
+/// Ctrl+C, or the signal that ends a program on a server. Requests that are under way get their answer.
+#[cfg(not(target_os = "android"))]
+async fn asked_to_stop() {
+    let pressed = async { _ = tokio::signal::ctrl_c().await };
+    #[cfg(unix)]
+    let ended = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => _ = signal.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let ended = std::future::pending::<()>();
+    tokio::select! { () = pressed => {}, () = ended => {} }
 }
 
 #[cfg(target_os = "android")]

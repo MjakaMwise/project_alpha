@@ -39,6 +39,18 @@ fn the_shop_page_knows_that_a_server_delivered_it() {
     assert!(showroom().contains("<html data-server lang="));
 }
 
+#[tokio::test]
+async fn browsers_ask_for_pages_again_and_keep_them_out_of_frames() {
+    let server = server("headers");
+    for (path, cache) in [("/", Some("no-cache")), ("/app.js", Some("no-cache")), ("/api/catalog", Some("no-cache")), ("/assets/orchid.webp", None)] {
+        let response = server.router.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let header = |name: &str| response.headers().get(name).map(|value| value.to_str().unwrap());
+        assert_eq!(header("cache-control"), cache, "{path}");
+        assert_eq!((header("x-frame-options"), header("x-content-type-options")), (Some("SAMEORIGIN"), Some("nosniff")), "{path}");
+    }
+}
+
 #[test]
 fn new_shopper_sees_catalog_order() {
     let app = test_app();

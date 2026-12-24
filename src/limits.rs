@@ -78,10 +78,12 @@ impl Origin {
         let address = match peer {
             // Our own web server passes the request on and adds the visitor at the end of the list.
             // Anything before that was written by the visitor and proves nothing.
+            // An address of the own network, like the one of a container, says nothing about them.
             Some(ip) if near(ip) => forwarded
                 .and_then(|list| list.rsplit(',').next())
                 .and_then(|last| last.trim().parse::<IpAddr>().ok())
-                .map(|ip| ip.to_canonical()),
+                .map(|ip| ip.to_canonical())
+                .filter(|ip| !near(*ip)),
             other => other,
         };
         Origin(address.map(|ip| match ip {
@@ -118,5 +120,6 @@ mod tests {
         assert_eq!(origin("::ffff:172.18.0.3", Some("2001:db8:1:2:3:4:5:6")).as_deref(), Some("2001:db8:1:2::/64"));
         assert_eq!(origin("127.0.0.1", None), None);
         assert_eq!(origin("127.0.0.1", Some("not an address")), None);
+        assert_eq!(origin("172.18.0.3", Some("172.18.0.1")), None, "the gateway in front of a container is not a visitor");
     }
 }
