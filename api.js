@@ -1,7 +1,7 @@
-// Customize works without a server. This file does what the Rust backend did, in the browser:
-// it ranks products for "Picked for you" and remembers saves, previews and demo orders on this device.
-// To use the Rust server instead, open the page with ?backend=server (or run
-// localStorage.setItem('customize-backend','server') once). Both give the same answers.
+// Talks to the shop's server when the server delivered this page (it marks the page with data-server).
+// The page also works without one, as a demo: then this file does the same work in the browser. It
+// ranks products for "Picked for you" and remembers saves, previews and demo orders on this device.
+// In the Android app, ?backend=server uses the server inside the app.
 (function () {
   const CATALOG = [{"id":"orchid","name":"White Orchid","type":"Plants","vessel":"Charcoal stoneware","description":"Arching white blooms and glossy leaves in a dark, textured pot.","price":4200,"height_cm":48,"size":"48 cm tall","light":"Bright indirect light","tags":["white","sculptural","stoneware"],"scale":0.35},{"id":"tulips","name":"Apricot Tulips","type":"Flowers","vessel":"Fluted ivory vase","description":"Soft apricot stems arranged in a low, fluted ceramic vase.","price":3100,"height_cm":32,"size":"32 cm tall","light":"Keep in a cool spot","tags":["peach","soft","ceramic"],"scale":0.28},{"id":"fern","name":"Boston Fern","type":"Plants","vessel":"Matte terracotta pot","description":"Feathery green fronds spill over a low terracotta pot.","price":2800,"height_cm":30,"size":"38 cm wide","light":"Indirect light","tags":["green","soft","terracotta"],"scale":0.25},{"id":"calla","name":"Burgundy Callas","type":"Flowers","vessel":"Tall bone ceramic vase","description":"Wine-dark calla lilies with clean stems and a tall ceramic vase.","price":3600,"height_cm":42,"size":"42 cm tall","light":"Keep in a cool spot","tags":["burgundy","sculptural","ceramic"],"scale":0.32}];
   const KEY = 'customize-shopper-state';
@@ -70,7 +70,7 @@
   // Signing in (auth.html) also switches to the server, so saves and orders follow the account.
   let stored = {};
   try { stored = { backend: localStorage.getItem('customize-backend'), session: localStorage.getItem('customize-session') }; } catch {}
-  const useServer = /[?&]backend=server/.test(location.search) || stored.backend === 'server' || stored.session === '1';
+  const useServer = 'server' in document.documentElement.dataset || /[?&]backend=server/.test(location.search) || stored.backend === 'server' || stored.session === '1';
 
   // Order tracking and accounts need the server; pages check this before calling them.
   window.customizeServer = useServer;

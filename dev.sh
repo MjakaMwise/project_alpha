@@ -44,8 +44,7 @@ start_web() {
     kill -0 "$server_pid" 2>/dev/null || { echo "The Rust server stopped. See the error above." >&2; exit 1; }
     sleep 1
   done
-  # ?backend=server makes the page use this Rust backend instead of its built-in one.
-  url="http://localhost:$PORT/?backend=server"
+  url="http://localhost:$PORT/"
   echo "Web: $url"
   echo "Log in / sign up: http://localhost:$PORT/auth.html   Shop admin: http://localhost:$PORT/admin.html"
   if [ -z "${CUSTOMIZE_ADMIN_EMAIL:-}" ]; then
