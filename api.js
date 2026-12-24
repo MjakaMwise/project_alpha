@@ -81,9 +81,23 @@
   // Order tracking and accounts need the server; pages check this before calling them.
   window.customizeServer = useServer;
 
-  window.customizeApi = async function (path, shopper, activity) {
+  const post = (body) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+  // Earlier versions named this browser with an id kept here. The server now knows it by a cookie,
+  // so what was saved under the old id is handed over once.
+  let handedOver;
+  async function handOver() {
+    let device = null;
+    try { device = localStorage.getItem('customize-shopper'); } catch {}
+    if (!device) return;
+    const r = await fetch('api/guest', post({ device }));
+    if (r.ok || r.status === 400) localStorage.removeItem('customize-shopper');
+  }
+
+  window.customizeApi = async function (path, activity) {
     if (useServer) {
-      const r = await fetch('api/' + path + '/' + shopper, activity && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(activity) });
+      await (handedOver ??= handOver().catch(() => {}));
+      const r = await fetch('api/' + path, activity && post(activity));
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not reach Customize. Try again.');
       return r.json();
     }

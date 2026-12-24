@@ -1,13 +1,13 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post, put},
 };
-use crate::database::{Connection, Database, Lease};
+use crate::database::{Database, Lease};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -17,12 +17,14 @@ use std::{
     time::Instant,
 };
 use tower_http::services::{ServeDir, ServeFile};
+use visitor::Visitor;
 
 mod database;
 mod admin;
 mod auth;
 mod orders;
 mod store;
+mod visitor;
 
 #[derive(Serialize, Deserialize)]
 struct Product {
@@ -72,6 +74,9 @@ struct OrderItem {
 struct App {
     db: Database,
     uploads: PathBuf,
+    guest_secret: String,
+    // The public address starts with https://.
+    https: bool,
     // Failed logins per email address: (count, first failure), for basic rate limiting.
     login_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -102,6 +107,12 @@ enum Interaction {
 }
 
 impl App {
+    /// Whether this visitor came over https: a web server in front says so for each request, and
+    /// CUSTOMIZE_PUBLIC_URL says so for all of them.
+    fn over_https(&self, headers: &HeaderMap) -> bool {
+        self.https || headers.get("x-forwarded-proto").is_some_and(|proto| proto.as_bytes().eq_ignore_ascii_case(b"https"))
+    }
+
     /// The database connection for one request.
     fn conn(&self) -> Result<Lease<'_>, ApiError> {
         self.db.get().map_err(|cause| {
@@ -145,12 +156,12 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-/// Signed-in shoppers keep their activity under their account instead of the device id.
+/// Signed-in shoppers keep their activity under their account instead of this browser.
 fn user_key(user_id: i64) -> String {
     format!("user-{user_id}")
 }
 
-fn catalog_view(catalog: &[Product], shopper: &Shopper) -> Json<Value> {
+fn catalog_view(catalog: &[Product], shopper: &Shopper) -> Value {
     let mut weights = HashMap::new();
     for product in catalog {
         let previews = shopper
@@ -197,13 +208,13 @@ fn catalog_view(catalog: &[Product], shopper: &Shopper) -> Json<Value> {
     } else {
         None
     };
-    Json(json!({
+    json!({
         "products": products,
         "saved": shopper.saved,
         "orders": shopper.orders,
         "personalized": personalized,
         "top_tag": top_tag
-    }))
+    })
 }
 
 fn product<'a>(catalog: &'a [Product], id: &str) -> Result<&'a Product, ApiError> {
@@ -290,40 +301,25 @@ fn apply(app: &[Product], shopper: &mut Shopper, interaction: Interaction) -> Re
     Ok(())
 }
 
-/// The products and activity record for this request: the account's when signed in, else the device's.
-fn shopper_context(conn: &Connection, headers: &HeaderMap, id: &str) -> Result<(Vec<Product>, String), ApiError> {
-    if !valid_id(id) {
-        return Err(error(StatusCode::BAD_REQUEST, "Invalid session."));
-    }
-    let key = match auth::session_user(conn, headers)? {
-        Some(user) => user_key(user.id),
-        None => id.to_string(),
-    };
-    Ok((store::active_products(conn).map_err(auth::db_error)?, key))
-}
-
-async fn catalog(
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+async fn catalog(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
     let conn = app.conn()?;
-    let (products, key) = shopper_context(&conn, &headers, &id)?;
-    let shopper = store::load_shopper(&conn, &key).map_err(auth::db_error)?;
-    Ok(catalog_view(&products, &shopper))
+    let visitor = Visitor::of(&app, &conn, &headers)?;
+    let products = store::active_products(&conn).map_err(auth::db_error)?;
+    let shopper = store::load_shopper(&conn, &visitor.key).map_err(auth::db_error)?;
+    Ok(visitor.answer(catalog_view(&products, &shopper)))
 }
 
 async fn record(
     State(app): State<Arc<App>>,
-    Path(id): Path<String>,
     headers: HeaderMap,
     Json(interaction): Json<Interaction>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let mut db = app.conn()?;
     let conn = db.transaction().map_err(auth::db_error)?;
-    let (products, key) = shopper_context(&conn, &headers, &id)?;
+    let visitor = Visitor::of(&app, &conn, &headers)?;
+    let products = store::active_products(&conn).map_err(auth::db_error)?;
     // Two requests from one shopper must not overwrite each other's changes.
-    conn.take_turns(&key).map_err(auth::db_error)?;
+    conn.take_turns(&visitor.key).map_err(auth::db_error)?;
     // Checkout details are checked before anything is saved.
     let checkout = match &interaction {
         Interaction::DemoOrder { order_id, delivery, .. } | Interaction::CartOrder { order_id, delivery, .. } => Some((
@@ -336,10 +332,10 @@ async fn record(
         _ => None,
     };
     // Changes are only written once the whole interaction is valid.
-    let mut shopper = store::load_shopper(&conn, &key).map_err(auth::db_error)?;
+    let mut shopper = store::load_shopper(&conn, &visitor.key).map_err(auth::db_error)?;
     apply(&products, &mut shopper, interaction)?;
-    let saved = store::save_shopper(&conn, &key, &shopper).and_then(|()| match &checkout {
-        Some((order_ref, delivery)) => orders::record_checkout(&conn, &key, &shopper, order_ref, delivery),
+    let saved = store::save_shopper(&conn, &visitor.key, &shopper).and_then(|()| match &checkout {
+        Some((order_ref, delivery)) => orders::record_checkout(&conn, &visitor, &shopper, order_ref, delivery),
         None => Ok(()),
     });
     saved.map_err(|cause| {
@@ -347,21 +343,46 @@ async fn record(
         error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save your activity. Try again.")
     })?;
     conn.commit().map_err(auth::db_error)?;
-    Ok(catalog_view(&products, &shopper))
+    Ok(visitor.answer(catalog_view(&products, &shopper)))
 }
 
-/// `legacy_json` is the old shoppers.json path. The database lives next to it as customize.db,
-/// and uploaded product images in uploads/.
-fn router_with_database(
-    root: PathBuf,
-    legacy_json: PathBuf,
-    admin: Option<(String, String)>,
-    database_url: Option<&str>,
-) -> Result<Router, Box<dyn std::error::Error>> {
-    let data = legacy_json.parent().map(PathBuf::from).unwrap_or_default();
-    let local = || store::open(&data.join("customize.db"), &legacy_json).map(Database::sqlite);
+/// What a server needs to know before it starts.
+#[derive(Default)]
+pub struct Settings {
+    /// The folder with the pages and pictures.
+    pub root: PathBuf,
+    /// The folder for customize.db and uploaded product images. An old shoppers.json in it is
+    /// imported once.
+    pub data: PathBuf,
+    /// Email and password of the first admin, for data without one.
+    pub admin: Option<(String, String)>,
+    /// PostgreSQL instead of customize.db.
+    pub database_url: Option<String>,
+    /// The address customers use, for example https://shop.example.com.
+    pub public_url: Option<String>,
+}
+
+impl Settings {
+    /// Reads everything but the folders from the environment.
+    pub fn from_env(root: PathBuf, data: PathBuf) -> Self {
+        let get = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Settings {
+            root,
+            data,
+            admin: get("CUSTOMIZE_ADMIN_EMAIL")
+                .zip(std::env::var("CUSTOMIZE_ADMIN_PASSWORD").ok().filter(|password| !password.is_empty())),
+            // Set but empty stays visible: it is a mistake, not a wish for the local file.
+            database_url: std::env::var("CUSTOMIZE_DATABASE_URL").ok(),
+            public_url: get("CUSTOMIZE_PUBLIC_URL"),
+        }
+    }
+}
+
+fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
+    let Settings { root, data, admin, database_url, public_url } = settings;
+    let local = || store::open(&data.join("customize.db"), &data.join("shoppers.json")).map(Database::sqlite);
     #[cfg(not(target_os = "android"))]
-    let db = match database_url {
+    let db = match database_url.as_deref() {
         Some(url) if !url.trim().is_empty() => store::open_postgres(url)?,
         Some(_) => return Err("CUSTOMIZE_DATABASE_URL is empty".into()),
         None => local()?,
@@ -369,15 +390,19 @@ fn router_with_database(
     #[cfg(target_os = "android")]
     let db = { let _ = database_url; local()? };
     auth::ensure_admin(&*db.get()?, admin)?;
+    let guest_secret = visitor::guest_secret(&*db.get()?)?;
     let uploads = data.join("uploads");
     let app = Arc::new(App {
         db,
         uploads: uploads.clone(),
+        guest_secret,
+        https: public_url.is_some_and(|url| url.starts_with("https://")),
         login_failures: Mutex::new(HashMap::new()),
     });
     let api = Router::new()
-        .route("/api/catalog/{id}", get(catalog))
-        .route("/api/activity/{id}", post(record))
+        .route("/api/catalog", get(catalog))
+        .route("/api/activity", post(record))
+        .route("/api/guest", post(visitor::claim_device))
         .route("/api/auth/signup", post(auth::signup))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
@@ -386,7 +411,7 @@ fn router_with_database(
         .route("/api/admin/shops/{id}", put(admin::update_shop).delete(admin::delete_shop))
         .route("/api/admin/shops/{id}/products", get(admin::list_products).post(admin::create_product))
         .route("/api/admin/products/{id}", put(admin::update_product).delete(admin::delete_product))
-        .route("/api/orders/mine/{shopper}", get(orders::mine))
+        .route("/api/orders/mine", get(orders::mine))
         .route("/api/orders/lookup", post(orders::lookup))
         .route("/api/orders/{number}/cancel", post(orders::cancel))
         .route("/api/admin/orders", get(orders::admin_list))
@@ -413,30 +438,13 @@ fn router_with_database(
     Ok(router.with_state(app))
 }
 
-fn router(root: PathBuf, legacy_json: PathBuf) -> Result<Router, Box<dyn std::error::Error>> {
-    let admin = match (
-        std::env::var("CUSTOMIZE_ADMIN_EMAIL"),
-        std::env::var("CUSTOMIZE_ADMIN_PASSWORD"),
-    ) {
-        (Ok(email), Ok(password)) if !email.is_empty() && !password.is_empty() => Some((email, password)),
-        _ => None,
-    };
-    let database_url = std::env::var("CUSTOMIZE_DATABASE_URL").ok();
-    router_with_database(root, legacy_json, admin, database_url.as_deref())
-}
-
-pub async fn run(
-    root: PathBuf,
-    database: PathBuf,
-    port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let router = router(root, database)?;
+pub async fn run(settings: Settings, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let router = router(settings)?;
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     println!("Customize is running at http://{}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
 }
-
 
 #[cfg(target_os = "android")]
 mod android {
@@ -458,7 +466,8 @@ mod android {
         if *started {
             return Ok(());
         }
-        let app = router(root, database).map_err(|e| e.to_string())?;
+        let data = database.parent().map(PathBuf::from).unwrap_or_default();
+        let app = router(Settings::from_env(root, data)).map_err(|e| e.to_string())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

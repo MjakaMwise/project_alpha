@@ -229,6 +229,7 @@ dependencies = [
  "argon2",
  "axum",
  "dotenvy",
+ "hmac",
  "jni",
  "rand_core",
  "rusqlite",

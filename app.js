@@ -30,9 +30,6 @@ const anglePrompts = [
 ];
 const heartIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>';
 
-const shopper = localStorage.getItem('customize-shopper') || crypto.randomUUID();
-localStorage.setItem('customize-shopper', shopper);
-
 let profile;
 let scene;
 let points = [];
@@ -57,7 +54,7 @@ function announce(message) {
 }
 
 async function request(path, activity) {
-  return window.customizeApi(path, shopper, activity);
+  return window.customizeApi(path, activity);
 }
 
 function record(activity) {
@@ -237,7 +234,7 @@ function openCheckout() {
       clearCart();
       let placed = null;
       if (window.customizeServer) {
-        try { placed = (await orderApi('mine/' + shopper)).orders.find((order) => order.ref === orderId) || null; } catch {}
+        try { placed = (await orderApi('mine')).orders.find((order) => order.ref === orderId) || null; } catch {}
       }
       dialog(
         'Order placed',
@@ -316,7 +313,7 @@ function openOrder(order) {
       }
       cancel.disabled = true;
       try {
-        const updated = await orderApi(order.number + '/cancel', { shopper });
+        const updated = await orderApi(order.number + '/cancel', {});
         openOrder(updated);
         renderAccountOrders();
       } catch (error) {
@@ -340,7 +337,7 @@ async function renderAccountOrders() {
     return;
   }
   let orders;
-  try { orders = (await orderApi('mine/' + shopper)).orders; } catch (error) {
+  try { orders = (await orderApi('mine')).orders; } catch (error) {
     box.replaceChildren(element('p', 'empty-state', error.message));
     return;
   }

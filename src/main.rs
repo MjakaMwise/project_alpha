@@ -11,5 +11,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = std::env::var("CUSTOMIZE_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.join("data"));
-    customize::run(root, data.join("shoppers.json"), port).await
+    customize::run(customize::Settings::from_env(root, data), port).await
 }

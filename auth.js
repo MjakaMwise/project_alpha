@@ -34,8 +34,6 @@
       if (!input.value.trim()) { input.focus(); return fail('Fill in every field.'); }
     }
     if (path === 'signup' && data.password.length < 8) return fail('Use a password of at least 8 characters.');
-    const shopper = localStorage.getItem('customize-shopper');
-    if (shopper) data.shopper = shopper;
     const send = form.querySelector('button[type="submit"]');
     send.disabled = true;
     try {

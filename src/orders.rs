@@ -1,13 +1,15 @@
 // Orders: recorded at checkout, tracked by the shopper, managed by admins.
 use crate::{
     ApiError, App, OrderItem, Shopper,
-    auth::{db_error, require_admin, session_user},
-    error, store, valid_id,
+    auth::{db_error, require_admin},
+    error, store,
+    visitor::Visitor,
 };
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use crate::database::{Connection, params};
 use rusqlite::OptionalExtension;
@@ -140,10 +142,9 @@ fn insert(
 }
 
 /// Called after a checkout interaction is saved: files the order for tracking (once per reference).
-pub fn record_checkout(conn: &Connection, shopper_key: &str, shopper: &Shopper, order_ref: &str, delivery: &Delivery) -> rusqlite::Result<()> {
-    let user_id = shopper_key.strip_prefix("user-").and_then(|id| id.parse().ok());
+pub fn record_checkout(conn: &Connection, visitor: &Visitor, shopper: &Shopper, order_ref: &str, delivery: &Delivery) -> rusqlite::Result<()> {
     if let Some(order) = shopper.orders.iter().find(|o| o.id == order_ref) {
-        insert(conn, shopper_key, user_id, order, delivery, store::now(), "")?;
+        insert(conn, &visitor.key, visitor.user_id(), order, delivery, store::now(), "")?;
     }
     Ok(())
 }
@@ -162,7 +163,7 @@ pub fn migrate_demo_orders(conn: &mut Connection) -> Result<(), Box<dyn std::err
     let mut moved = 0;
     for (key, data) in shoppers {
         let Ok(shopper) = serde_json::from_str::<Shopper>(&data) else { continue };
-        let user_id = key.strip_prefix("user-").and_then(|id| id.parse().ok());
+        let user_id = key.strip_prefix("user-").and_then(|id| id.parse().ok()).filter(|id| crate::user_key(*id) == key);
         for order in &shopper.orders {
             if insert(&tx, &key, user_id, order, &Delivery::default(), store::now(), "Demo order placed before tracking existed")?.is_some() {
                 moved += 1;
@@ -245,28 +246,17 @@ fn change_status(conn: &Connection, id: i64, status: &str, note: &str, actor: &s
     Ok(())
 }
 
-/// The activity key and account for this request (same rule as the catalog).
-fn owner(conn: &Connection, headers: &HeaderMap, shopper: &str) -> Result<(String, Option<i64>), ApiError> {
-    if !valid_id(shopper) {
-        return Err(bad("Invalid session."));
-    }
-    Ok(match session_user(conn, headers)? {
-        Some(user) => (crate::user_key(user.id), Some(user.id)),
-        None => (shopper.to_string(), None),
-    })
-}
-
 /* ---------- shopper ---------- */
 
-pub async fn mine(State(app): State<Arc<App>>, headers: HeaderMap, Path(shopper): Path<String>) -> Result<Json<Value>, ApiError> {
+pub async fn mine(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
     let conn = app.conn()?;
-    let (key, user) = owner(&conn, &headers, &shopper)?;
+    let visitor = Visitor::of(&app, &conn, &headers)?;
     let ids: Vec<i64> = conn
         .prepare("SELECT id FROM orders WHERE shopper_key = ?1 OR (?2 IS NOT NULL AND user_id = ?2) ORDER BY id DESC LIMIT 100")
-        .and_then(|mut s| s.query_map(params![key, user], |r| r.get(0))?.collect())
+        .and_then(|mut s| s.query_map(params![visitor.key, visitor.user_id()], |r| r.get(0))?.collect())
         .map_err(db_error)?;
     let orders = ids.into_iter().map(|id| order_json(&conn, id)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(json!({ "orders": orders })))
+    Ok(visitor.answer(json!({ "orders": orders })))
 }
 
 #[derive(Deserialize)]
@@ -308,19 +298,14 @@ pub async fn lookup(State(app): State<Arc<App>>, Json(body): Json<Lookup>) -> Re
     }
 }
 
-#[derive(Deserialize)]
-pub struct CancelBody {
-    shopper: String,
-}
-
-pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(order): Path<String>, Json(body): Json<CancelBody>) -> Result<Json<Value>, ApiError> {
+pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(order): Path<String>) -> Result<Json<Value>, ApiError> {
     let conn = app.conn()?;
-    let (key, user) = owner(&conn, &headers, &body.shopper)?;
+    let visitor = Visitor::of(&app, &conn, &headers)?;
     let id = parse_number(&order).ok_or_else(|| error(StatusCode::NOT_FOUND, "Order not found."))?;
     let status: String = conn
         .query_row(
             "SELECT status FROM orders WHERE id = ?1 AND (shopper_key = ?2 OR (?3 IS NOT NULL AND user_id = ?3))",
-            params![id, key, user],
+            params![id, visitor.key, visitor.user_id()],
             |r| r.get(0),
         )
         .optional()

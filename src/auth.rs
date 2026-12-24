@@ -1,5 +1,5 @@
 // Accounts and sessions: signup, login, logout, "who am I", and the first admin.
-use crate::{ApiError, App, error, store};
+use crate::{ApiError, App, error, store, visitor};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::SaltString,
@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
-use crate::database::{Connection, params};
+use crate::database::{Connection, Transaction, params};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const COOKIE: &str = "customize_session";
+const COOKIE: &str = "customize_session";
 const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_FAILURES: u32 = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -73,8 +73,15 @@ fn dummy_hash() -> &'static str {
     HASH.get_or_init(|| hash_password("customize-placeholder-password"))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `bytes` random bytes, written as text.
+pub fn random_token(bytes: usize) -> String {
+    let mut token = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut token);
+    hex(&token)
 }
 
 fn token_hash(token: &str) -> String {
@@ -103,16 +110,26 @@ pub fn valid_password(password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn session_token(headers: &HeaderMap) -> Option<String> {
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
+        .find(|(found, _)| *found == name)
         .map(|(_, value)| value.to_string())
-        .filter(|value| (32..=128).contains(&value.len()))
+}
+
+/// A cookie that page scripts cannot read. Over https it is marked Secure, so the browser never
+/// sends it over an open connection.
+pub fn cookie(app: &App, headers: &HeaderMap, name: &str, value: &str, max_age: i64) -> String {
+    let secure = if app.over_https(headers) { "; Secure" } else { "" };
+    format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+}
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, COOKIE).filter(|value| (32..=128).contains(&value.len()))
 }
 
 /// The signed-in user for this request, if the session cookie is valid and unexpired.
@@ -135,10 +152,8 @@ pub fn require_admin(conn: &Connection, headers: &HeaderMap) -> Result<User, Api
     }
 }
 
-fn start_session(conn: &Connection, user_id: i64) -> Result<String, ApiError> {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    let token = hex(&bytes);
+fn start_session(app: &App, headers: &HeaderMap, conn: &Connection, user_id: i64) -> Result<String, ApiError> {
+    let token = random_token(32);
     let now = store::now();
     conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now]).map_err(db_error)?;
     conn.execute(
@@ -146,11 +161,19 @@ fn start_session(conn: &Connection, user_id: i64) -> Result<String, ApiError> {
         params![token_hash(&token), user_id, now + SESSION_SECONDS],
     )
     .map_err(db_error)?;
-    Ok(format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}"))
+    Ok(cookie(app, headers, COOKIE, &token, SESSION_SECONDS))
 }
 
 fn signed_in(cookie: String, user: User) -> impl IntoResponse {
     ([(header::SET_COOKIE, cookie)], Json(json!({ "user": user })))
+}
+
+/// What this browser saved and ordered as a guest now belongs to the account.
+fn bring_guest_along(app: &App, headers: &HeaderMap, conn: &Transaction, user: &User) -> Result<(), ApiError> {
+    match visitor::guest_key(app, headers) {
+        Some(guest) => store::adopt(conn, &guest, &crate::user_key(user.id), Some(user.id)).map_err(db_error),
+        None => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,11 +181,9 @@ pub struct Signup {
     name: String,
     email: String,
     password: String,
-    #[serde(default)]
-    shopper: Option<String>,
 }
 
-pub async fn signup(State(app): State<Arc<App>>, Json(body): Json<Signup>) -> Result<impl IntoResponse, ApiError> {
+pub async fn signup(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Signup>) -> Result<impl IntoResponse, ApiError> {
     let name = body.name.trim().to_string();
     let email = body.email.trim().to_lowercase();
     if name.is_empty() || name.chars().count() > 80 {
@@ -190,10 +211,8 @@ pub async fn signup(State(app): State<Arc<App>>, Json(body): Json<Signup>) -> Re
     let user = conn
         .query_row("SELECT * FROM users WHERE id = ?1", [conn.last_insert_rowid()], User::from_row)
         .map_err(db_error)?;
-    if let Some(shopper) = &body.shopper {
-        store::adopt_shopper(&conn, shopper, user.id).map_err(db_error)?;
-    }
-    let cookie = start_session(&conn, user.id)?;
+    bring_guest_along(&app, &headers, &conn, &user)?;
+    let cookie = start_session(&app, &headers, &conn, user.id)?;
     conn.commit().map_err(db_error)?;
     Ok((StatusCode::CREATED, signed_in(cookie, user)))
 }
@@ -202,11 +221,9 @@ pub async fn signup(State(app): State<Arc<App>>, Json(body): Json<Signup>) -> Re
 pub struct Login {
     email: String,
     password: String,
-    #[serde(default)]
-    shopper: Option<String>,
 }
 
-pub async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<impl IntoResponse, ApiError> {
+pub async fn login(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Login>) -> Result<impl IntoResponse, ApiError> {
     let email = body.email.trim().to_lowercase();
     let too_many = || error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait 15 minutes and try again.");
     {
@@ -237,11 +254,11 @@ pub async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Resu
         }
     };
     app.login_failures.lock().expect("failure lock").remove(&email);
-    let conn = app.conn()?;
-    if let Some(shopper) = &body.shopper {
-        store::adopt_shopper(&conn, shopper, user.id).map_err(db_error)?;
-    }
-    let cookie = start_session(&conn, user.id)?;
+    let mut db = app.conn()?;
+    let conn = db.transaction().map_err(db_error)?;
+    bring_guest_along(&app, &headers, &conn, &user)?;
+    let cookie = start_session(&app, &headers, &conn, user.id)?;
+    conn.commit().map_err(db_error)?;
     Ok(signed_in(cookie, user))
 }
 
@@ -251,7 +268,7 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<i
         conn.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(&token)])
             .map_err(db_error)?;
     }
-    let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let cookie = cookie(&app, &headers, COOKIE, "", 0);
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))))
 }
 

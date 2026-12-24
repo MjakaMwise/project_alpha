@@ -1,6 +1,6 @@
 // SQLite storage: users, sessions, shops, their products and shopper activity.
 use crate::{Product, Shopper};
-use crate::database::{Connection, params};
+use crate::database::{Connection, Transaction, params};
 #[cfg(not(target_os = "android"))]
 use crate::database::Database;
 use rusqlite::OptionalExtension;
@@ -218,31 +218,28 @@ pub fn save_shopper(conn: &Connection, key: &str, shopper: &Shopper) -> rusqlite
     Ok(())
 }
 
-/// Moves an anonymous shopper's previews, saves and orders into a signed-in account.
-pub fn adopt_shopper(conn: &Connection, anonymous: &str, user_id: i64) -> rusqlite::Result<()> {
-    if !crate::valid_id(anonymous) {
-        return Ok(());
-    }
-    let from = load_shopper(conn, anonymous)?;
-    let key = crate::user_key(user_id);
-    let mut into = load_shopper(conn, &key)?;
-    for (product, count) in from.previews {
-        let entry = into.previews.entry(product).or_default();
+/// Moves the previews, saves and orders of one record into another: a guest who signs in.
+pub fn adopt(tx: &Transaction, from: &str, to: &str, user_id: Option<i64>) -> rusqlite::Result<()> {
+    tx.take_turns(from)?;
+    tx.take_turns(to)?;
+    let old = load_shopper(tx, from)?;
+    let mut new = load_shopper(tx, to)?;
+    for (product, count) in old.previews {
+        let entry = new.previews.entry(product).or_default();
         *entry = (*entry).max(count).min(3);
     }
-    into.saved.extend(from.saved);
-    for order in from.orders {
-        if !into.orders.iter().any(|o| o.id == order.id) {
-            into.orders.push(order);
+    new.saved.extend(old.saved);
+    for order in old.orders {
+        if !new.orders.iter().any(|o| o.id == order.id) {
+            new.orders.push(order);
         }
     }
-    save_shopper(conn, &key, &into)?;
-    conn.execute("DELETE FROM shoppers WHERE id = ?1", [anonymous])?;
-    // Orders placed on this device now belong to the account too.
-    conn.execute(
+    save_shopper(tx, to, &new)?;
+    tx.execute("DELETE FROM shoppers WHERE id = ?1", [from])?;
+    tx.execute(
         "UPDATE orders SET shopper_key = ?1, user_id = ?2 WHERE shopper_key = ?3
          AND NOT EXISTS (SELECT 1 FROM orders existing WHERE existing.shopper_key = ?1 AND existing.ref = orders.ref)",
-        params![key, user_id, anonymous],
+        params![to, user_id, from],
     )?;
     Ok(())
 }
