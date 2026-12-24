@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
+    net::SocketAddr,
+    sync::Arc,
 };
 use tower_http::services::{ServeDir, ServeFile};
 use visitor::Visitor;
@@ -22,6 +22,7 @@ use visitor::Visitor;
 mod database;
 mod admin;
 mod auth;
+mod limits;
 mod orders;
 mod store;
 mod visitor;
@@ -77,8 +78,7 @@ struct App {
     guest_secret: String,
     // The public address starts with https://.
     https: bool,
-    // Failed logins per email address: (count, first failure), for basic rate limiting.
-    login_failures: Mutex<HashMap<String, (u32, Instant)>>,
+    limits: limits::Limits,
 }
 
 #[derive(Deserialize)]
@@ -312,8 +312,12 @@ async fn catalog(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Resp
 async fn record(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    origin: limits::Origin,
     Json(interaction): Json<Interaction>,
 ) -> Result<Response, ApiError> {
+    if !matches!(interaction, Interaction::Preview { .. } | Interaction::Save { .. }) {
+        app.limits.attempt(origin.rule("orders", 40).as_slice())?;
+    }
     let mut db = app.conn()?;
     let conn = db.transaction().map_err(auth::db_error)?;
     let visitor = Visitor::of(&app, &conn, &headers)?;
@@ -397,7 +401,7 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         uploads: uploads.clone(),
         guest_secret,
         https: public_url.is_some_and(|url| url.starts_with("https://")),
-        login_failures: Mutex::new(HashMap::new()),
+        limits: Default::default(),
     });
     let api = Router::new()
         .route("/api/catalog", get(catalog))
@@ -442,7 +446,7 @@ pub async fn run(settings: Settings, port: u16) -> Result<(), Box<dyn std::error
     let router = router(settings)?;
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     println!("Customize is running at http://{}", listener.local_addr()?);
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -453,7 +457,7 @@ mod android {
         JNIEnv,
         objects::{JClass, JString},
     };
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
     // One server per Android process, retained across Activity recreation.
     static STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
@@ -482,7 +486,7 @@ mod android {
         std::thread::Builder::new()
             .name("customize-server".into())
             .spawn(move || {
-                if let Err(error) = runtime.block_on(async { axum::serve(listener, app).await }) {
+                if let Err(error) = runtime.block_on(async { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await }) {
                     eprintln!("Customize server stopped: {error}");
                 }
             })

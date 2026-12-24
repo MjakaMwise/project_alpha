@@ -1,5 +1,5 @@
 // Accounts and sessions: signup, login, logout, "who am I", and the first admin.
-use crate::{ApiError, App, error, store, visitor};
+use crate::{ApiError, App, error, limits::Origin, store, visitor};
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::SaltString,
@@ -16,15 +16,11 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    sync::{Arc, OnceLock},
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
 
 const COOKIE: &str = "customize_session";
 const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
-const MAX_FAILURES: u32 = 5;
-const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 pub const ROLES: [&str; 3] = ["shopper", "shop_owner", "admin"];
 
 #[derive(Clone, Serialize)]
@@ -65,6 +61,14 @@ fn verify_password(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash)
         .map(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
         .unwrap_or(false)
+}
+
+/// Checking or making a password hash needs much memory on purpose. A few at a time keep a small
+/// server alive when many people, or one program, sign in at once.
+async fn one_of_a_few<T>(work: impl FnOnce() -> T) -> T {
+    static TURNS: Semaphore = Semaphore::const_new(4);
+    let _turn = TURNS.acquire().await;
+    work()
 }
 
 /// Used when the email is unknown, so a failed login takes as long either way.
@@ -183,7 +187,7 @@ pub struct Signup {
     password: String,
 }
 
-pub async fn signup(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Signup>) -> Result<impl IntoResponse, ApiError> {
+pub async fn signup(State(app): State<Arc<App>>, headers: HeaderMap, origin: Origin, Json(body): Json<Signup>) -> Result<impl IntoResponse, ApiError> {
     let name = body.name.trim().to_string();
     let email = body.email.trim().to_lowercase();
     if name.is_empty() || name.chars().count() > 80 {
@@ -193,7 +197,8 @@ pub async fn signup(State(app): State<Arc<App>>, headers: HeaderMap, Json(body):
         return Err(error(StatusCode::BAD_REQUEST, "Enter a valid email address."));
     }
     valid_password(&body.password)?;
-    let hash = hash_password(&body.password);
+    app.limits.attempt(origin.rule("signup", 30).as_slice())?;
+    let hash = one_of_a_few(|| hash_password(&body.password)).await;
     let mut db = app.conn()?;
     let conn = db.transaction().map_err(db_error)?;
     let inserted = conn.execute(
@@ -223,16 +228,16 @@ pub struct Login {
     password: String,
 }
 
-pub async fn login(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Login>) -> Result<impl IntoResponse, ApiError> {
+pub async fn login(State(app): State<Arc<App>>, headers: HeaderMap, origin: Origin, Json(body): Json<Login>) -> Result<impl IntoResponse, ApiError> {
     let email = body.email.trim().to_lowercase();
-    let too_many = || error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait 15 minutes and try again.");
-    {
-        let mut failures = app.login_failures.lock().expect("failure lock");
-        failures.retain(|_, (_, since)| since.elapsed() < FAILURE_WINDOW);
-        if failures.get(&email).is_some_and(|(count, _)| *count >= MAX_FAILURES) {
-            return Err(too_many());
-        }
+    let wrong = || error(StatusCode::UNAUTHORIZED, "Email or password is incorrect.");
+    if !valid_email(&email) {
+        return Err(wrong());
     }
+    // One person guessing, many addresses guessing one account, one address guessing many accounts.
+    let mut rules = vec![(format!("login {email} from {}", origin.name()), 5), (format!("login {email}"), 30)];
+    rules.extend(origin.rule("login", 50));
+    app.limits.attempt(&rules)?;
     let found = {
         let conn = app.conn()?;
         conn.query_row("SELECT * FROM users WHERE email = ?1", [&email], |row| {
@@ -242,18 +247,15 @@ pub async fn login(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): 
         .map_err(db_error)?
     };
     let user = match found {
-        Some((user, hash)) if verify_password(&body.password, &hash) => user,
-        other => {
-            if other.is_none() {
-                verify_password(&body.password, dummy_hash());
-            }
-            let mut failures = app.login_failures.lock().expect("failure lock");
-            let entry = failures.entry(email).or_insert((0, Instant::now()));
-            entry.0 += 1;
-            return Err(error(StatusCode::UNAUTHORIZED, "Email or password is incorrect."));
+        Some((user, hash)) if one_of_a_few(|| verify_password(&body.password, &hash)).await => user,
+        Some(_) => return Err(wrong()),
+        None => {
+            one_of_a_few(|| verify_password(&body.password, dummy_hash())).await;
+            return Err(wrong());
         }
     };
-    app.login_failures.lock().expect("failure lock").remove(&email);
+    app.limits.give_back(&rules);
+    app.limits.forget(&rules[0].0);
     let mut db = app.conn()?;
     let conn = db.transaction().map_err(db_error)?;
     bring_guest_along(&app, &headers, &conn, &user)?;

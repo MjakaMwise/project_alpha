@@ -2,7 +2,9 @@
 use crate::{
     ApiError, App, OrderItem, Shopper,
     auth::{db_error, require_admin},
-    error, store,
+    error,
+    limits::Origin,
+    store,
     visitor::Visitor,
 };
 use axum::{
@@ -15,11 +17,7 @@ use crate::database::{Connection, params};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc};
 
 pub const STATUSES: [&str; 6] = ["placed", "confirmed", "preparing", "out_for_delivery", "delivered", "cancelled"];
 
@@ -266,36 +264,24 @@ pub struct Lookup {
 }
 
 /// Guests track an order with its number and the phone used at checkout.
-pub async fn lookup(State(app): State<Arc<App>>, Json(body): Json<Lookup>) -> Result<Json<Value>, ApiError> {
+pub async fn lookup(State(app): State<Arc<App>>, origin: Origin, Json(body): Json<Lookup>) -> Result<Json<Value>, ApiError> {
     let not_found = || error(StatusCode::NOT_FOUND, "No order matches that number and phone.");
-    let limit_key = format!("order:{}", body.number.trim().to_ascii_uppercase());
-    {
-        let mut failures = app.login_failures.lock().expect("failure lock");
-        failures.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(15 * 60));
-        if failures.get(&limit_key).is_some_and(|(count, _)| *count >= 5) {
-            return Err(error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait 15 minutes and try again."));
-        }
-    }
+    let id = parse_number(&body.number).ok_or_else(not_found)?;
+    let mut rules = vec![(format!("lookup {id}"), 5)];
+    rules.extend(origin.rule("lookup", 30));
+    app.limits.attempt(&rules)?;
     let conn = app.conn()?;
-    let found = parse_number(&body.number).and_then(|id| {
-        conn.query_row("SELECT phone FROM orders WHERE id = ?1", [id], |r| r.get::<_, String>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .map(|phone| (id, phone))
-    });
+    let phone: Option<String> = conn
+        .query_row("SELECT phone FROM orders WHERE id = ?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(db_error)?;
     let wanted = phone_key(&body.phone);
-    match found {
-        Some((id, phone)) if wanted.len() == 9 && phone_key(&phone) == wanted => {
-            app.login_failures.lock().expect("failure lock").remove(&limit_key);
-            Ok(Json(order_json(&conn, id)?))
-        }
-        _ => {
-            let mut failures = app.login_failures.lock().expect("failure lock");
-            failures.entry(limit_key).or_insert((0, Instant::now())).0 += 1;
-            Err(not_found())
-        }
+    if wanted.len() != 9 || phone.is_none_or(|phone| phone_key(&phone) != wanted) {
+        return Err(not_found());
     }
+    app.limits.give_back(&rules);
+    app.limits.forget(&rules[0].0);
+    Ok(Json(order_json(&conn, id)?))
 }
 
 pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(order): Path<String>) -> Result<Json<Value>, ApiError> {

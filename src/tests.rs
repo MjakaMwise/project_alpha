@@ -1,6 +1,7 @@
 // Tests for the whole server: ranking, accounts, shops and orders over HTTP.
 use super::*;
 use crate::database::Connection;
+use axum::extract::ConnectInfo;
 use std::{collections::BTreeMap, path::Path};
 use tower::ServiceExt;
 
@@ -210,10 +211,14 @@ fn migrations() -> Vec<String> {
 }
 
 /// Sends one request; answers with the status, every cookie that was set, and the body.
+/// The header "peer" stands for the address at the other end of the connection.
 async fn exchange(router: &Router, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> (StatusCode, Vec<String>, Value) {
     let mut request = Request::builder().method(method).uri(path);
     for (name, value) in headers {
-        request = request.header(*name, *value);
+        request = match *name {
+            "peer" => request.extension(ConnectInfo(SocketAddr::new(value.parse().expect("address"), 50000))),
+            name => request.header(name, *value),
+        };
     }
     let request = match body {
         Some(body) => request.header("content-type", "application/json").body(Body::from(body.to_string())),

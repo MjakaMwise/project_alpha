@@ -55,3 +55,60 @@ async fn wrong_password_is_generic_and_rate_limited() {
     let (status, _, _) = call(&server, "POST", "/api/auth/login", None, Some(json!({"email": "w@example.com", "password": "right-password"}))).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
+
+fn wrong_login(email: &str) -> Option<Value> {
+    Some(json!({"email": email, "password": "not-the-password"}))
+}
+
+#[tokio::test]
+async fn many_tries_at_the_same_moment_do_not_get_around_the_limit() {
+    let server = server("parallel-login");
+    let tries: Vec<_> = (0..25)
+        .map(|_| {
+            let router = server.router.clone();
+            tokio::spawn(async move { exchange(&router, "POST", "/api/auth/login", &[("peer", "203.0.113.5")], wrong_login("admin@example.com")).await.0 })
+        })
+        .collect();
+    let mut checked = 0;
+    for answer in tries {
+        match answer.await.unwrap() {
+            StatusCode::UNAUTHORIZED => checked += 1,
+            status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+    assert_eq!(checked, 5);
+}
+
+#[tokio::test]
+async fn sign_in_tries_are_limited_per_person_per_account_and_per_address() {
+    let server = server("login-limits");
+    let right = Some(json!({"email": "admin@example.com", "password": "admin-password"}));
+    let login = async |headers: &[(&str, &str)], body: Option<Value>| exchange(&server.router, "POST", "/api/auth/login", headers, body).await.0;
+
+    // Someone who guesses is stopped; the owner of the account, elsewhere, is not.
+    for _ in 0..5 {
+        assert_eq!(login(&[("peer", "203.0.113.5")], wrong_login("admin@example.com")).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(login(&[("peer", "203.0.113.5")], right.clone()).await, StatusCode::TOO_MANY_REQUESTS);
+    // Writing another address into the request does not help.
+    assert_eq!(login(&[("peer", "203.0.113.5"), ("x-forwarded-for", "198.51.100.77")], right.clone()).await, StatusCode::TOO_MANY_REQUESTS);
+    for _ in 0..40 {
+        assert_eq!(login(&[("peer", "198.51.100.1")], right.clone()).await, StatusCode::OK, "signing in rightly is never limited");
+    }
+    // Behind a web server the visitor's address counts, not the web server's.
+    for visitor in 1..=5 {
+        for _ in 0..5 {
+            let status = login(&[("peer", "127.0.0.1"), ("x-forwarded-for", &format!("8.8.8.8, 192.0.2.{visitor}"))], wrong_login("admin@example.com")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+    // Thirty wrong tries from everywhere together close the account for a while.
+    assert_eq!(login(&[("peer", "198.51.100.1")], right.clone()).await, StatusCode::TOO_MANY_REQUESTS);
+
+    // One address trying many accounts.
+    for account in 0..50 {
+        assert_eq!(login(&[("peer", "203.0.113.80")], wrong_login(&format!("person{account}@example.com"))).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(login(&[("peer", "203.0.113.80")], wrong_login("person51@example.com")).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(login(&[("peer", "203.0.113.81")], wrong_login("person51@example.com")).await, StatusCode::UNAUTHORIZED);
+}

@@ -91,3 +91,15 @@ async fn admins_move_orders_through_each_status() {
     let (_, _, filtered) = call(&server, "GET", "/api/admin/orders?shop=999", Some(&admin), None).await;
     assert_eq!(filtered["orders"], json!([]));
 }
+
+#[tokio::test]
+async fn guessing_the_phone_of_an_order_is_limited_however_the_number_is_written() {
+    let server = server("lookup-limit");
+    Browser::new(&server).place("order-ref-0001").await;
+    let lookup = async |number: &str, phone: &str| call(&server, "POST", "/api/orders/lookup", None, Some(json!({"number": number, "phone": phone}))).await.0;
+    assert_eq!(lookup("1", "0712345678").await, StatusCode::OK);
+    for number in ["CU-000001", "cu-1", "1", " CU1 ", "0001"] {
+        assert_eq!(lookup(number, "0799999999").await, StatusCode::NOT_FOUND, "{number}");
+    }
+    assert_eq!(lookup("CU-01", "0712345678").await, StatusCode::TOO_MANY_REQUESTS);
+}
