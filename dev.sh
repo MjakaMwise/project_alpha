@@ -47,8 +47,8 @@ start_web() {
   url="http://localhost:$PORT/"
   echo "Web: $url"
   echo "Log in / sign up: http://localhost:$PORT/auth.html   Shop admin: http://localhost:$PORT/admin.html"
-  if [ -z "${CUSTOMIZE_ADMIN_EMAIL:-}" ]; then
-    echo "Tip: no admin env vars set. To create the first admin: CUSTOMIZE_ADMIN_EMAIL=you@example.com CUSTOMIZE_ADMIN_PASSWORD='a long password' ./dev.sh -w"
+  if [ -z "${CUSTOMIZE_ADMIN_EMAIL:-}" ] && ! grep -qs '^CUSTOMIZE_ADMIN_EMAIL=.' "$ROOT/.env"; then
+    echo "Tip: for the first admin, copy .env.example to .env and write an email and a password into it."
   fi
   [ "${NO_BROWSER:-0}" = "1" ] && return
   (xdg-open "$url" || open "$url") >/dev/null 2>&1 || true

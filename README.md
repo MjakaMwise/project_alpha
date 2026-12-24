@@ -1,89 +1,127 @@
 # Customize
 
-Customize is a local, interactive showroom mockup for flowers and indoor plants. The frontend uses plain HTML, CSS, and JavaScript. The Rust service serves the catalog, stores interactions and demo orders, and ranks catalog items using that history.
+A shop for indoor plants, flowers and vases in Kenya. Customers place the products into a photo of their own room, at their real size, and order everything at once.
 
-## Run
+The server is written in Rust (Axum) and keeps its records in one SQLite file, or in PostgreSQL. The pages are plain HTML, CSS and JavaScript. There is also an Android app.
 
-From this folder, run `cargo run` and open http://127.0.0.1:4173. Set `PORT` if you need a different port.
+## Start it on your computer
 
-## Accounts and shop admin
-
-The Rust server now has accounts, sessions and a shop admin. The Rust server supports the Casini central PostgreSQL database when `CUSTOMIZE_DATABASE_URL` is set (the desktop binary loads `.env`). Without it, data lives in SQLite at `data/customize.db` (set `CUSTOMIZE_DATA` to use another folder). See [central database rollout](supabase/README.md) before importing data or switching the server. On first start the server imports the old `data/shoppers.json` into the database and renames it to `shoppers.json.migrated`. The original catalog in `src/catalog.json` becomes the default shop **CASINI**.
-
-**Create the first admin.** No password is built in. Start the server once with both variables set:
+You need [Rust](https://rustup.rs). From this folder:
 
 ```sh
-CUSTOMIZE_ADMIN_EMAIL=you@example.com CUSTOMIZE_ADMIN_PASSWORD='a long password' ./dev.sh -w
+cp .env.example .env   # write an email and a password for the first admin into it
+./dev.sh -w            # starts the server and opens http://localhost:4173
 ```
 
-If no admin exists, this creates one (or makes an existing account with that email an admin, keeping its password). Once an admin exists the variables are ignored, so you can drop them afterwards. The password must be 8–128 characters.
+`cargo run` starts the server without opening the browser. The first start takes a few minutes. The shop begins with the products of the shop **CASINI** from `src/catalog.json`.
 
-- **Log in / sign up:** http://localhost:4173/auth.html (also `/login`, `/signup`). The **Account** screen links here. New accounts are shoppers. After signing in, the Account screen shows your name and a **Log out** button, and the shop uses the server so saves and orders follow your account. Saves and orders made on the device before signing in move into the account.
-- **Shop admin:** http://localhost:4173/admin.html (also `/admin`), admins only. Search, create, edit, suspend and delete shops; assign an owner (a shopper assigned as owner becomes a shop owner); add, edit and remove each shop's products, including uploading a product image (PNG, JPEG or WebP up to 5 MB, stored in `data/uploads/`); list users and change roles. Suspended shops' products are hidden from the shop. You cannot remove your own admin role or the last admin.
-- Roles: `shopper`, `shop_owner`, `admin`. Shop owners do not have their own management page yet; admins manage every shop.
-- Sessions are random tokens in an httpOnly, SameSite=Lax cookie that lasts 30 days; only a SHA-256 of the token is stored. Passwords are hashed with Argon2. Five failed logins for one email lock it for 15 minutes. The cookie is not marked `Secure` because the app is served over plain http on localhost; add HTTPS and `Secure` before exposing it on a network.
+- The shop: http://localhost:4173
+- Log in or create an account: http://localhost:4173/login
+- Shop admin: http://localhost:4173/admin
 
-API: `POST /api/auth/signup|login|logout`, `GET /api/auth/me`; admin: `GET/POST /api/admin/shops`, `PUT/DELETE /api/admin/shops/{id}`, `GET/POST /api/admin/shops/{id}/products`, `PUT/DELETE /api/admin/products/{id}`, `GET /api/admin/users`, `PUT /api/admin/users/{id}`, `POST /api/admin/uploads`.
+These settings come from the environment or from `.env`:
 
-### Orders
+| Setting | What it does |
+| --- | --- |
+| `CUSTOMIZE_ADMIN_EMAIL`, `CUSTOMIZE_ADMIN_PASSWORD` | Create the first admin when there is none. An existing account with this email becomes the admin and keeps its password. |
+| `CUSTOMIZE_DATA` | Folder for `customize.db` and uploaded pictures. Default: `data`. |
+| `CUSTOMIZE_DATABASE_URL` | PostgreSQL instead of `customize.db`, see [supabase/README.md](supabase/README.md). |
+| `CUSTOMIZE_PUBLIC_URL` | The address customers use, for example `https://shop.example.com`. With https, cookies are only sent over https. |
+| `CUSTOMIZE_HOST`, `PORT` | Where the server listens. Default: `127.0.0.1` and `4173`. |
+| `CUSTOMIZE_DOMAIN` | The address without `https://`. Only for `docker compose`. |
 
-Checkout asks for delivery details (name, phone, delivery address or area, optional note) and records an order with a readable number such as `CU-000012`. Payment stays a demo: nothing is charged and no SMS or email is sent.
+## Put it online
 
-- **Shoppers:** Account › **My orders** lists their orders; each opens a tracking timeline (Placed → Confirmed → Preparing → Out for delivery → Delivered, or Cancelled) with times and any note from the shop. They can cancel while an order is still Placed. **Track an order** finds any order by its number plus the phone used at checkout (five wrong tries lock that number for 15 minutes). Orders placed before signing in move into the account.
-- **Admins:** the **Orders** tab in `admin.html` shows counts (new, in progress, delivered today, all), search by order number, name or phone, and filters by status, shop and date. Opening an order shows items, customer, delivery details and history; **Mark as …** moves it one step forward and **Cancel order** cancels it, both with a confirmation and an optional note recorded in the history. Delivered and cancelled orders are final.
-- Demo orders made before order tracking existed are moved in automatically on first start, without delivery details.
+You need a small Linux server with [Docker](https://docs.docker.com/engine/install/), and a domain name that points to it. Ports 80 and 443 must be open.
 
-API: `GET /api/orders/mine/{shopper}`, `POST /api/orders/lookup`, `POST /api/orders/{number}/cancel`; admin: `GET /api/admin/orders`, `GET/PUT /api/admin/orders/{id}`.
+```sh
+git clone <address of this repository> /srv/customize && cd /srv/customize
+cp .env.example .env   # fill in the domain and the first admin
+docker compose up -d --build
+```
 
-The built-in browser backend (`api.js`, used without `?backend=server`) still works with no login and shows the original four products. Accounts and admin-created products need the Rust server.
+The first build takes a while. Then the shop is at `https://your-domain`; Caddy gets and renews the certificate by itself.
 
-## Try the full flow
+- **Update:** `git pull && docker compose up -d --build`. The data file is brought up to date by itself.
+- **Backup:** `scripts/backup.sh` copies the data of the running shop into `backups/`. Let cron run it every night, and copy the folder to another machine: it holds customer data.
+- **Restore:** `scripts/restore.sh backups/<file>`, also on a new server after the three steps above.
+- **An admin who forgot the password:** `docker compose exec shop customize reset-link you@example.com` prints a link for a new one. On your own computer: `cargo run -- reset-link you@example.com`.
+- **What the server says:** `docker compose logs shop`
 
-1. Open **Shop**. Tap the heart on products you like to save them. After a few saves or previews, a "Picked for you" note explains why items are ranked first.
-2. Open a product and tap **See it in your room**. Choose a sample room, a saved room, or **Record a room**.
-3. Recording has two modes. **Four angles** guides you through up to four photos, one per wall. **Panorama** takes one wide photo from your camera's panorama mode.
-4. Tap the photo to place the product. Tap a placed product to open its sheet: change its size, swap it, move it, copy it, remove it, save it, or add it to the cart.
-5. In a four-angle room, tap a thumbnail at the bottom or swipe the photo to change angle. The number on a thumbnail is how many products are placed there. In a panorama, drag (or use the arrow keys) to look around.
-6. To see true sizes, tap **Set scale**, tap two ends of something in the photo whose length you know (a sofa, a door), and enter its length in cm. Products then draw at their real height from `height_cm` in `src/catalog.json`. Each room angle keeps its own scale. Tap **Scale set ✓** to measure again or clear it.
-7. Open **Cart** and choose **Check out** to place one demo order for everything in it.
-8. **Rooms** has a menu on each saved room to rename it and its angles, add angles, or delete it. **You** shows your saved items, rooms and orders.
+Another web server works too. Set `CUSTOMIZE_PUBLIC_URL`, pass requests on to port 4173 and add the headers `X-Forwarded-For` and `X-Forwarded-Proto`.
 
-Placement layouts, including each product's size, are saved on the device for each room angle.
+## How the shop works
 
-Room photos and cart quantities stay on the device in IndexedDB and local storage. The Rust service stores product preview counts, saves, demo orders, accounts and shops in `data/customize.db` (SQLite). Checkout is simulated.
+**Orders.** Prices, stock and totals always come from the server. A cart with products of several shops becomes one order for each shop, with a number such as `CU-000012`. An order goes from placed to confirmed, preparing, out for delivery and delivered, or it is cancelled. Customers can cancel until the shop confirms.
+
+**Stock.** A product with a number in stock is counted: placing an order takes the pieces, cancelling puts them back, and the last piece goes to one customer. Products without a number are always for sale.
+
+**Payment.** Each shop chooses M-Pesa (its till or paybill number), payment on delivery, or both. The customer pays the shop directly and enters the code from the M-Pesa message; the shop compares it with the money it received and marks the order as paid. A cancelled order that was paid shows that a refund is due. A shop can set a fixed delivery cost; without one, shop and customer agree on it.
+
+**Customers.** Nobody needs an account to order. Guests are recognised by a cookie, and find an order on any device with its number and the phone number from the checkout. What they saved and ordered moves into their account when they sign up or log in.
+
+**Roles.** Admins manage every shop, all orders and the users. A shop owner manages the products, orders and payment settings of their own shops and sees nothing of the others. An admin makes someone a shop owner by choosing them as the owner of a shop.
+
+**Passwords.** There is no mail service. An admin makes a link for a new password in the user list and sends it to the person, for example by WhatsApp. It works once, within 24 hours.
+
+**Walkthrough.** The guided tour ends with a practice order: everything is checked, nothing is ordered.
+
+Not on the pages yet, only in the API below: stock, payment settings, M-Pesa codes, and a page for shop owners.
+
+## Try it
+
+1. Open **Shop** and tap the heart on products you like. After a few saves, "Picked for you" explains why some come first.
+2. Open a product and tap **See it in your space**. Choose a sample space, or **Record a space** with up to four photos or one panorama.
+3. Tap the photo to place the product. Tap a placed product to resize, copy, move, swap or remove it.
+4. Tap **Set scale**, tap both ends of something whose length you know, and enter its length. Products then have their real size.
+5. **Add all to cart**, then **Check out**.
+
+Photos of rooms and the cart stay on the device of the customer.
+
+## API
+
+Everything is JSON. Errors look like `{"error": "What happened and what to do"}`.
+
+| Request | Who | What it does |
+| --- | --- | --- |
+| `GET /api/catalog` | everyone | Products, best match first, with saved products |
+| `POST /api/activity` | everyone | `kind`: `preview`, `save`, or `cart_order` to order |
+| `POST /api/orders/quote` | everyone | What a cart costs, for each shop, and how to pay |
+| `GET /api/orders/mine` | everyone | Orders of this guest or account |
+| `POST /api/orders/lookup` | everyone | An order by number and phone |
+| `POST /api/orders/{number}/payment`, `/cancel` | customer | Hand in an M-Pesa code, cancel |
+| `POST /api/auth/signup`, `/login`, `/logout`, `/reset`; `GET /api/auth/me` | everyone | Accounts |
+| `GET /api/admin/shops`; `PUT /api/admin/shops/{id}/payment` | shop owner, admin | Shops, payment settings |
+| `GET`, `POST /api/admin/shops/{id}/products`; `PUT`, `DELETE /api/admin/products/{id}`; `POST /api/admin/uploads` | shop owner, admin | Products and their pictures |
+| `GET /api/admin/orders`; `GET`, `PUT /api/admin/orders/{id}`; `PUT /api/admin/orders/{id}/payment` | shop owner, admin | Orders and their payment |
+| `POST /api/admin/shops`; `PUT`, `DELETE /api/admin/shops/{id}` | admin | Create, change, delete shops |
+| `GET /api/admin/users`; `PUT /api/admin/users/{id}`; `POST /api/admin/users/{id}/reset-link` | admin | Roles, links for a new password |
 
 ## Test
 
-`cargo test` runs the ranking, save and order tests, plus signup/login/logout, wrong-password and rate-limit, admin-only access, shop and product CRUD, and the shoppers.json import.
+`cargo test` tests the rules above over HTTP, each time with a new data file. The same tests run on PostgreSQL, see [supabase/README.md](supabase/README.md).
 
-## Run on Android
+## Android
 
-The APK includes the Rust backend, showroom HTML/CSS/JavaScript, and sample images. It runs independently on the device, including offline; no desktop server or ADB port forwarding is needed.
+The app holds the pages and its own small server, so it works without internet. Orders placed in it stay on the phone: they are for trying out and do not reach a shop.
 
-Open the `android` folder in Android Studio and select the **app** run configuration. The build currently uses the Linux x86_64 Android NDK toolchain. Install NDK **30.0.16248370** and Rust, then add the Android Rust targets once:
+Install Android Studio, the NDK **30.0.16248370** (the build expects Linux x86_64) and Rust, and add the targets once:
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
+./dev.sh -a            # builds, installs and starts the app on a phone or an emulator
 ```
 
-From the `android` folder, build the sample APK:
+`./gradlew :app:assembleDebug` in the folder `android` only builds it: `android/app/build/outputs/apk/debug/app-debug.apk`. It runs on ARM64 phones and x86_64 emulators from Android 8.0.
+
+A release for customers is signed with your own key, which never belongs in this repository. Put the key at `android/customize.keystore`, or name another place in `CUSTOMIZE_KEYSTORE`, and give its password:
 
 ```sh
-./gradlew :app:assembleDebug
+CUSTOMIZE_KEYSTORE_PASSWORD='...' ./gradlew :app:assembleRelease
 ```
 
-The debug-signed APK is at `android/app/build/outputs/apk/debug/app-debug.apk`. It supports ARM64 phones and x86_64 emulators running Android 8.0 or later. Gradle builds the Rust shared libraries and packages the showroom assets automatically.
+`CUSTOMIZE_KEY_ALIAS` (default `customize`) and `CUSTOMIZE_KEY_PASSWORD` (default: the same password) are only needed when they differ. Without a password the release is built unsigned.
 
-On launch, the app copies showroom assets into its private storage and starts one Rust server per app process on device loopback port 4175, off the main thread. The WebView loads that local showroom and uses Android's camera and photo picker for photo input. Saves and demo orders stay in the app's private `customize.db` (an older `shoppers.json` is imported on first start), survive app restarts and updates, and are removed when app storage is cleared or the app is uninstalled. Checkout remains a demo.
+## Demo without a server
 
-The desktop `cargo run` workflow above is still available.
-
-## Run it with dev.sh
-
-```sh
-./dev.sh -w        # web: Rust server on http://localhost:4173 (uses the Rust backend)
-./dev.sh -a        # Android: build, install and launch on an emulator or phone
-./dev.sh -w -a     # both at once (also -wa)
-```
-
-The page also works without the server. `api.js` ranks products and saves activity in the browser, so `index.html` can be hosted as a static page on desktop or Android. Add `?backend=server` to the address to use the Rust backend instead, which is what `dev.sh -w` opens.
+`index.html`, `style.css`, `app.js`, `api.js` and `assets` also work as plain files on any web space. The page is then a demo with four products that remembers everything in the browser. Orders and accounts need the server.

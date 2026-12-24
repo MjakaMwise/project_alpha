@@ -1,72 +1,45 @@
-# Casini central database
+# PostgreSQL instead of the data file
 
-Target: **casini**, project `otbigsimwwlnuwkigehv`.
-Dashboard: https://supabase.com/dashboard/project/otbigsimwwlnuwkigehv
+One server with its data file is the simplest way to run the shop. Use PostgreSQL when several servers share one shop, or when the records should live in Supabase.
 
-The desktop/server Rust backend supports PostgreSQL through `CUSTOMIZE_DATABASE_URL`.
-If the variable is absent it uses the existing SQLite database. If it is set but
-invalid or unreachable, startup fails instead of silently writing to SQLite.
-The desktop binary loads `.env` before starting; environment variables take precedence.
-Android retains embedded SQLite for offline use. Android data is not automatically
-synchronized with the central server by this change.
+1. **Create the tables.** Run the files in `migrations/`, in order, in the SQL editor of Supabase, or with `psql` as the owner of an empty database:
 
-## Rollout
+   ```sh
+   for file in supabase/migrations/*.sql; do psql "$ADDRESS" -v ON_ERROR_STOP=1 -f "$file"; done
+   ```
 
-1. Stop app servers that write to the source SQLite database. Do not restart them
-   until the import and cutover are complete; a snapshot cannot include later writes.
-2. In the Casini dashboard's Connect dialog, copy the exact server-side PostgreSQL
-   URL. Use session pooling on port 5432 if the server only supports IPv4. Copy
-   `.env.example` to `.env` and replace its placeholder URL. URL-encode special
-   characters in the password. Keep this file and all credentials on the server.
-   Verified TLS is enforced by the Rust driver and import script. If required,
-   download the project's CA and add `sslrootcert=/absolute/path/to/ca.crt` to the URL.
-3. Apply `supabase/migrations/202611160001_initial.sql` once using the dashboard SQL
-   editor or a database-owner connection. The remote tool call in this session was
-   cancelled; the remote `customize` schema was confirmed empty afterward.
-4. Import the existing database **before first starting the PostgreSQL backend**.
-   The backend seeds its catalog on first startup; the importer intentionally
-   refuses to overwrite any nonempty destination table.
+2. **Tell the server the address.** Put it into `.env`, in single quotes. Special characters in the password are written as in web addresses (`@` is `%40`).
 
-   With `CUSTOMIZE_DATABASE_URL` exported in the shell (the Python script does not
-   read `.env`), run:
+   ```sh
+   CUSTOMIZE_DATABASE_URL='postgresql://postgres:PASSWORD@HOST:5432/postgres?sslmode=verify-full&sslrootcert=/absolute/path/ca.crt'
+   ```
 
-   ```bash
+   In Supabase, the dialog **Connect** shows the address; use the session pooler (port 5432) when your server has no IPv6. The database settings offer the certificate for `sslrootcert`; leave that part out when the database has a certificate of a public authority. Connections to another machine are always encrypted and verified.
+
+3. **Move an existing shop** before the first start with PostgreSQL. Stop the server first, then:
+
+   ```sh
    python3 scripts/import_sqlite.py --source data/customize.db
    ```
 
-   Requires `psql`. This creates a consistent, private SQLite backup, normalizes
-   email case, rejects duplicate emails, imports all nine tables in one transaction,
-   preserves IDs, resets identity sequences, and verifies row counts. Any import
-   failure rolls back the transaction. Password hashes and sessions are preserved;
-   the app continues using its existing authentication rather than Supabase Auth.
-5. Start the Rust server with `cargo run` or `./dev.sh -w`. Verify signup, login,
-   logout, admin authorization, catalog edits, saved items, checkout and tracking
-   before moving live traffic. All devices must use this same hosted Rust backend
-   to share accounts and orders. A separately deployed HTTPS backend and Android
-   API routing are needed for the APK to share central data.
-6. Check Supabase security/performance advisors after the live migration. App tables
-   are in the private `customize` schema with RLS enabled and browser roles denied
-   table/schema access. No browser-facing privileged RPC or service key is added.
+   This needs `psql` 16 or newer. It makes a copy of the data file, moves everything in one step and checks the number of rows. If something is wrong, nothing is imported and the tool says why. Everybody stays logged in, and order numbers go on.
 
-Uploads remain on the Rust server filesystem. Back them up alongside the database.
-Room photos and cart contents stored on a device remain on that device.
+   With `docker compose`, stop the web part with `docker compose stop web`, run `scripts/backup.sh`, and unpack `customize.db` from the new file in `backups/`.
 
-## Verification
+4. **Start the server.** When `CUSTOMIZE_DATABASE_URL` is set, the server never falls back to the data file: without a connection it does not start. If the connection breaks later, it comes back by itself. In a container, `sslrootcert` has to be a path inside the container; add the file as a volume in `compose.yaml`.
 
-`cargo test --offline`: 26 passed, 1 integration test ignored. The schema and current
-SQLite dataset were also imported successfully into local PostgreSQL 18 in single-user
-mode, with row counts and identity sequence resets checked. Network sockets are
-restricted in this environment, so no live PostgreSQL HTTP roundtrip was claimed.
+Later versions can bring new files in `migrations/`. Run them before you start the new version; the server tells you when one is missing.
 
-For the complete integration test, apply the schema to an **empty disposable**
-PostgreSQL database, set `CUSTOMIZE_TEST_DATABASE_URL` with verified TLS, and run:
+**Backup:** copy the records with `pg_dump`. Uploaded pictures stay on the server, in the data folder; `scripts/backup.sh` copies them.
 
-```bash
-cargo test postgres_central_database_roundtrip -- --ignored --test-threads=1
+The tables are in the schema `customize`, with row level security and without rights for the browser roles of Supabase. Only the server reads and writes them.
+
+## Tests
+
+The tests create and delete databases, so give them a PostgreSQL server that holds nothing else:
+
+```sh
+docker run -d --rm --name customize-test -e POSTGRES_PASSWORD=test -p 127.0.0.1:5433:5432 postgres:17
+CUSTOMIZE_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:5433/postgres cargo test -- --include-ignored
+docker stop customize-test
 ```
-
-The integration test writes fixture users/orders and must never target production.
-It checks login/logout, duplicate signup, authorization, saved items, idempotent
-checkout, filtered admin queries and visibility through two independent app connections.
-
-Connection reference: https://supabase.com/docs/guides/database/connecting-to-postgres
