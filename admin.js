@@ -440,6 +440,7 @@
   const methodNames = { mpesa: 'M-Pesa', on_delivery: 'On delivery' };
   let current = null;
   let listed = [];
+  let asked = 0;
 
   async function loadOrders({ older = false, quiet = false } = {}) {
     const params = new URLSearchParams();
@@ -452,8 +453,11 @@
     if ($('order-to').value) params.set('to', dayStart($('order-to').value, 1));
     if (older) params.set('before', listed.at(-1).id);
     params.set('today', dayStart(new Date().toLocaleDateString('en-CA')));
+    // On a slow line an earlier answer may come last. Only the newest question counts.
+    const turn = asked += 1;
     let data;
-    try { data = await api('admin/orders?' + params); } catch (error) { return quiet ? undefined : toast(error.message); }
+    try { data = await api('admin/orders?' + params); } catch (error) { return quiet || turn !== asked ? undefined : toast(error.message); }
+    if (turn !== asked) return;
     listed = older ? [...listed, ...data.orders] : data.orders;
     $('order-more').hidden = !data.more;
     const c = data.counts;
@@ -547,13 +551,20 @@
   // as it is now, with the reason.
   async function changeOrder(path, json, done) {
     const buttons = $('order-form').querySelectorAll('button:not([data-close])');
+    const typed = json.code && $('payment-code')?.value;
+    const note = $('order-note').value;
     for (const control of buttons) control.disabled = true;
     try {
-      showOrder(await api('admin/orders/' + current.id + path, { method: 'PUT', json: { ...json, note: $('order-note').value } }));
+      showOrder(await api('admin/orders/' + current.id + path, { method: 'PUT', json: { ...json, note } }));
       toast(current.number + ': ' + done + '.');
       loadOrders({ quiet: true });
     } catch (error) {
-      if (error.status === 409) await api('admin/orders/' + current.id).then(showOrder, () => {});
+      if (error.status === 409) {
+        await api('admin/orders/' + current.id).then(showOrder, () => {});
+        // What was typed is still there for the next try.
+        $('order-note').value = note;
+        if (typed && $('payment-code')) $('payment-code').value = typed;
+      }
       formError($('order-form'), error.message);
     } finally {
       for (const control of buttons) control.disabled = false;
@@ -576,6 +587,8 @@
     const code = $('payment-code')?.value || '';
     if (await confirmAction(title + '?', text, title)) await changeOrder('/payment', { status, code }, paymentNames[status]);
   }
+  // Enter in the field for the code would close the order and lose what was typed.
+  $('order-form').addEventListener('submit', (event) => event.preventDefault());
   $('order-next').addEventListener('click', () => setOrderStatus($('order-next').dataset.status));
   $('order-cancel').addEventListener('click', () => setOrderStatus('cancelled'));
   $('order-search').addEventListener('input', debounce(() => loadOrders()));

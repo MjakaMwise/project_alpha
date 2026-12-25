@@ -104,6 +104,15 @@ for (const [index, size] of Object.keys(sizes).entries()) {
     await page.locator('.payment-box .pay.unpaid').first().waitFor();
     assert.equal((await customer('GET', 'orders/mine')).orders.find((found) => found.id === mine.id).payment.events.at(-1).note, 'No money with this code');
 
+    // Enter keeps the order open, and a refused code can be corrected.
+    const taken = await order('test_palm', 'TESTCODE4' + index);
+    await page.fill('#order-note', 'Seen on the statement');
+    await page.fill('#payment-code', taken.payment.code);
+    await page.press('#payment-code', 'Enter');
+    await confirm(page, 'Mark as paid');
+    await page.getByText('already belongs to another order').waitFor();
+    assert.deepEqual([await page.inputValue('#payment-code'), await page.inputValue('#order-note')], [taken.payment.code, 'Seen on the statement']);
+
     await page.fill('#payment-code', 'TESTCODE3' + index);
     await confirm(page, 'Mark as paid');
     await page.locator('.payment-box .pay.paid').first().waitFor();
@@ -165,6 +174,24 @@ test('a shopper and a visitor see no admin page', async () => {
   await shop.logIn(page, { email: 'shopper@example.test', password: 'shopper-password' }, '?next=admin');
   await page.getByText('This account has no shop to manage.').waitFor();
   assert.equal(await page.locator('#console').isVisible(), false);
+});
+
+test('a late answer never replaces the orders of the chosen filter', async () => {
+  await order('calla');
+  const page = await shop.visit();
+  await shop.logIn(page, admin, '?next=admin');
+  await page.click('#tab-orders');
+  await page.locator('#order-rows .status').first().waitFor();
+  await page.route('**/api/admin/orders?*status=placed*', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await route.continue();
+  });
+  const late = page.waitForResponse(/status=placed/);
+  await page.selectOption('#order-status', 'placed');
+  await page.selectOption('#order-status', 'preparing');
+  await late;
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('#order-rows .status.placed').count(), 0);
 });
 
 test('older orders come with a button when the list is long', async () => {
