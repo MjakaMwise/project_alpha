@@ -78,7 +78,7 @@ fn just_changed() -> ApiError {
     error(StatusCode::CONFLICT, "This order has just changed. Open it again to see where it is now.")
 }
 
-#[derive(Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default, PartialEq)]
 pub struct Delivery {
     #[serde(default)]
     pub name: String,

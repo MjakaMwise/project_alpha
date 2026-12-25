@@ -61,6 +61,25 @@ async fn sending_a_checkout_again_does_not_order_twice() {
 }
 
 #[tokio::test]
+async fn a_repeated_checkout_never_hides_what_changed_since() {
+    let server = server("orders-repeat");
+    let mut guest = Browser::new(&server);
+    let delivery = |address: &str| json!({ "delivery": { "name": "Amina", "phone": "0712 345 678", "address": address } });
+    let (status, _) = guest.order("order-ref-0001", &[("orchid", 1)], delivery("Westlands")).await;
+    assert_eq!(status, StatusCode::OK);
+    // The answer got lost, and the customer corrects the address before trying again.
+    let (status, body) = guest.order("order-ref-0001", &[("orchid", 1)], delivery("Kilimani")).await;
+    assert_eq!((status, &body["ordered"]), (StatusCode::CONFLICT, &json!(["CU-000001"])));
+    let (status, _) = guest.order("order-ref-0001", &[("orchid", 1)], delivery(" Westlands ")).await;
+    assert_eq!(status, StatusCode::OK, "nothing changed");
+    // A cancelled order is not an answer to a new one.
+    guest.post("/api/orders/CU-000001/cancel", json!({})).await;
+    let (status, body) = guest.order("order-ref-0001", &[("orchid", 1)], delivery("Westlands")).await;
+    assert_eq!((status, &body["ordered"]), (StatusCode::CONFLICT, &json!(["CU-000001"])));
+    assert_eq!(guest.orders().await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_cart_must_make_sense() {
     let server = server("orders-cart");
     let mut guest = Browser::new(&server);

@@ -187,6 +187,25 @@ test('an order whose answer got lost is not placed twice', async () => {
   assert.equal(await page.evaluate(() => fetch('api/orders/mine').then((r) => r.json()).then((j) => j.orders.length)), 1);
 });
 
+test('a corrected address after a lost answer is never dropped silently', async () => {
+  const page = await shop.visit('phone', cart({ tulips: 1 }));
+  await page.click('#nav-cart');
+  await page.click('.cart-checkout');
+  await fillDelivery(page);
+  await page.getByLabel('When it is delivered').check();
+  await page.route('**/api/activity', async (route) => { await route.fetch(); await route.abort(); }, { times: 1 });
+  await placeOrder(page).click();
+  await page.getByText('never placed twice').waitFor();
+  await page.fill('#modal [name=address]', 'Another street');
+  await placeOrder(page).click();
+  await page.getByText('You already ordered this cart').waitFor();
+  const addresses = () => page.evaluate(() => fetch('api/orders/mine').then((r) => r.json()).then((j) => j.orders.map((order) => order.customer.address)));
+  assert.deepEqual(await addresses(), ['Test Street, Nairobi']);
+  await placeOrder(page).click();
+  await page.locator('#modal .order-number').waitFor();
+  assert.deepEqual(await addresses(), ['Another street', 'Test Street, Nairobi']);
+});
+
 test('a product that is no longer sold leaves the cart and the total of a space', async () => {
   const { id } = await shop.boss('POST', 'admin/shops/1/products', { name: 'Short Visit', type: 'Plants', price: 900, height_cm: 30, image: 'assets/fern.webp' });
   const point = (product, x) => ({ x, y: 0.6, product: { id: product, name: product, price: 1, image: 'assets/fern.webp' } });

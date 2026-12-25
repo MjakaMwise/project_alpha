@@ -350,6 +350,8 @@ function openCheckout() {
       showPlaced(placed, { practice, demo });
     } catch (error) {
       if (error.product_id || error.total) return update(error.message);
+      // An earlier try did arrive, with other details. The next press is an order of its own.
+      if (error.ordered) try { sessionStorage.removeItem('customize-checkout'); } catch {}
       const answered = error.status >= 400 && error.status < 500;
       feedback.textContent = answered ? error.message : 'The shop did not answer. Press the button again: the same order is never placed twice.';
       confirm.disabled = false;

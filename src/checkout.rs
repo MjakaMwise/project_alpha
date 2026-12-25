@@ -309,6 +309,28 @@ pub fn place(tx: &Transaction, visitor: &Visitor, checkout: Checkout) -> Result<
         if before != now {
             return Err(error(StatusCode::CONFLICT, "Order reference already used."));
         }
+        let changed = tx
+            .prepare("SELECT id, shop_id, status, payment_method, customer_name, phone, address, note FROM orders WHERE shopper_key = ?1 AND checkout = ?2 ORDER BY id")
+            .and_then(|mut s| {
+                s.query_map(params![visitor.key, checkout.order_id], |r| {
+                    let method: String = r.get("payment_method")?;
+                    let asked = r.get::<_, Option<i64>>("shop_id")?.and_then(|shop| checkout.payments.get(&shop.to_string()));
+                    let placed = Delivery { name: r.get("customer_name")?, phone: r.get("phone")?, address: r.get("address")?, note: r.get("note")? };
+                    let same = r.get::<_, String>("status")? != "cancelled" && asked.is_none_or(|asked| *asked == method) && placed == delivery;
+                    Ok((!same).then_some(orders::number(r.get("id")?)))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(db_error)?;
+        let changed: Vec<String> = changed.into_iter().flatten().collect();
+        // Answering "placed" would hide that the new address never reached the shop.
+        if !changed.is_empty() {
+            let message = format!(
+                "You already ordered this cart: see {} under Account › My orders. Nothing new was ordered. To order it once more, press the button again.",
+                changed.join(" and ")
+            );
+            return Err((StatusCode::CONFLICT, Json(json!({ "error": message, "ordered": changed }))));
+        }
         let total = earlier.iter().map(|(_, total)| total).sum();
         return Ok(Outcome::Placed(earlier.into_iter().map(|(id, _)| id).collect(), remembered(total, items)));
     }
