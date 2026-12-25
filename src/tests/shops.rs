@@ -62,7 +62,7 @@ async fn shop_and_product_crud_reaches_the_catalog() {
     assert!(catalog_ids(&view).contains(&"kentia_palm".to_string()));
     assert!(catalog_ids(&view).contains(&"orchid".to_string()));
 
-    let (status, _, edited) = call(&server, "PUT", "/api/admin/products/kentia_palm", Some(&admin), Some(json!({"name": "Kentia Palm", "type": "Plants", "price": 4900, "height_cm": 80}))).await;
+    let (status, _, edited) = call(&server, "PUT", "/api/admin/products/kentia_palm", Some(&admin), Some(json!({"name": "Kentia Palm", "type": "Plants", "price": 4900, "height_cm": 80, "image": "assets/parlor_palm.webp"}))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(edited["price"], 4900);
 
@@ -109,9 +109,9 @@ async fn shop_owners_see_and_change_only_their_own_shop() {
     assert_eq!(owner.get("/api/admin/orders?q=CU-000001").await["orders"], json!([]));
 
     // Their own shop: products, orders and payment.
-    let palm = json!({"name": "Kentia Palm", "type": "Plants", "price": 5600, "height_cm": 85, "stock": 7});
+    let palm = json!({"name": "Kentia Palm", "type": "Plants", "price": 5600, "height_cm": 85, "stock": 7, "image": "assets/orchid.webp"});
     assert_eq!(owner.put("/api/admin/products/kentia_palm", palm).await["stock"], 7);
-    let (status, _) = owner.post(&format!("/api/admin/shops/{greens}/products"), json!({"name": "Snake Plant", "type": "Plants", "price": 1200, "height_cm": 40})).await;
+    let (status, _) = owner.post(&format!("/api/admin/shops/{greens}/products"), json!({"name": "Snake Plant", "type": "Plants", "price": 1200, "height_cm": 40, "image": "assets/orchid.webp"})).await;
     assert_eq!(status, StatusCode::CREATED);
     let order = owner.put("/api/admin/orders/2", json!({"status": "confirmed"})).await;
     assert_eq!(order["events"][1]["actor"], "shop:owner@example.com");
@@ -215,7 +215,7 @@ async fn deleting_never_takes_an_open_order_or_an_old_name_with_it() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     // A product may go; its order keeps name and price, and a new product gets an id of its own.
     assert_eq!(admin.send("DELETE", "/api/admin/products/kentia_palm", None).await.0, StatusCode::OK);
-    let (_, product) = admin.post(&format!("{shop}/products"), json!({"name": "Kentia Palm", "type": "Plants", "price": 9000, "height_cm": 90, "stock": 1})).await;
+    let (_, product) = admin.post(&format!("{shop}/products"), json!({"name": "Kentia Palm", "type": "Plants", "price": 9000, "height_cm": 90, "stock": 1, "image": "assets/orchid.webp"})).await;
     assert_eq!(product["id"], "kentia_palm_2");
     assert_eq!(guest.orders().await[0]["items"][0]["price"], 5400);
     guest.send("POST", "/api/orders/1/cancel", None).await;
@@ -224,4 +224,21 @@ async fn deleting_never_takes_an_open_order_or_an_old_name_with_it() {
     let order = guest.orders().await.remove(0);
     assert_eq!((order["shop"].is_null(), order["items"][0]["shop_name"].as_str()), (true, Some("Nairobi Greens")));
     assert_eq!(admin.send("DELETE", &shop, None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_product_always_has_a_picture() {
+    let server = server("picture");
+    let mut admin = Browser::admin(&server).await;
+    let mut product = json!({"name": "Snake Plant", "type": "Plants", "price": 1200, "height_cm": 40});
+    let (status, body) = admin.post("/api/admin/shops/1/products", product.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    product["image"] = json!("assets/orchid.webp");
+    let (status, _) = admin.post("/api/admin/shops/1/products", product.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    product["image"] = Value::Null;
+    let (status, _) = admin.send("PUT", "/api/admin/products/snake_plant", Some(product.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a picture can be replaced, not removed");
+    // The first catalog brings its pictures as files.
+    admin.put("/api/admin/products/fern", product).await;
 }

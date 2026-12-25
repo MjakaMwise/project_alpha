@@ -320,7 +320,7 @@ async fn second_shop(admin: &mut Browser, owner: Option<i64>) -> i64 {
     let (status, shop) = admin.post("/api/admin/shops", json!({"name": "Nairobi Greens", "owner_id": owner})).await;
     assert_eq!(status, StatusCode::CREATED, "{shop}");
     let id = shop["id"].as_i64().unwrap();
-    let (status, product) = admin.post(&format!("/api/admin/shops/{id}/products"), json!({"name": "Kentia Palm", "type": "Plants", "price": 5400, "height_cm": 80})).await;
+    let (status, product) = admin.post(&format!("/api/admin/shops/{id}/products"), json!({"name": "Kentia Palm", "type": "Plants", "price": 5400, "height_cm": 80, "image": "assets/orchid.webp"})).await;
     assert_eq!((status, product["id"].as_str()), (StatusCode::CREATED, Some("kentia_palm")), "{product}");
     id
 }

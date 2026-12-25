@@ -360,6 +360,10 @@ pub async fn list_products(State(app): State<Arc<App>>, headers: HeaderMap, Path
     Ok(Json(json!({ "products": products })))
 }
 
+fn picture_missing() -> ApiError {
+    bad("Add a picture of the product. Customers place it into a photo of their room.")
+}
+
 /// A product of a shop this person works for.
 fn product(conn: &Connection, staff: &Staff, id: &str) -> Result<Product, ApiError> {
     conn.query_row(
@@ -378,6 +382,9 @@ pub async fn create_product(State(app): State<Arc<App>>, headers: HeaderMap, Pat
     let staff = require_staff(&conn, &headers)?;
     shop_json(&conn, &staff, shop)?;
     let mut product = product_fields(String::new(), input)?;
+    if product.image.is_none() {
+        return Err(picture_missing());
+    }
     // Product ids are shared by the shopper app (saves, orders, image names), so keep them unique
     // and stable. An id from an earlier order is never used for something else.
     conn.take_turns("product ids").map_err(db_error)?;
@@ -411,9 +418,13 @@ pub async fn update_product(State(app): State<Arc<App>>, headers: HeaderMap, Pat
     let mut db = app.conn()?;
     let conn = db.transaction().map_err(db_error)?;
     let staff = require_staff(&conn, &headers)?;
-    product(&conn, &staff, &id)?;
+    let before = product(&conn, &staff, &id)?;
     let (stock, stock_was) = (input.stock, input.stock_was);
     let fields = product_fields(id.clone(), input)?;
+    // The products of the first catalog have no picture here: theirs is assets/<id>.webp.
+    if fields.image.is_none() && before.image.is_some() {
+        return Err(picture_missing());
+    }
     conn.execute(
         "UPDATE products SET name = ?1, type = ?2, vessel = ?3, description = ?4, price = ?5, height_cm = ?6,
          size = ?7, light = ?8, tags = ?9, scale = ?10, image = ?11 WHERE id = ?12",
