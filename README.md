@@ -40,10 +40,10 @@ cp .env.example .env   # fill in the domain and the first admin
 docker compose up -d --build
 ```
 
-The first build takes a while. Then the shop is at `https://your-domain`; Caddy gets and renews the certificate by itself.
+The first build takes several minutes and fits into 1 GB of free memory. Then the shop is at `https://your-domain`; Caddy gets and renews the certificate by itself.
 
 - **Update:** `git pull && docker compose up -d --build`. The data file is brought up to date by itself.
-- **Backup:** `scripts/backup.sh` copies the data of the running shop into `backups/`. Let cron run it every night, and copy the folder to another machine: it holds customer data.
+- **Backup:** `scripts/backup.sh` copies the data of the running shop into `backups/` and removes copies older than 30 days. Let cron run it every night, and copy the folder to another machine: it holds customer data.
 - **Restore:** `scripts/restore.sh backups/<file>`, also on a new server after the three steps above.
 - **An admin who forgot the password:** `docker compose exec shop customize reset-link you@example.com` prints a link for a new one. On your own computer: `cargo run -- reset-link you@example.com`.
 - **What the server says:** `docker compose logs shop`
