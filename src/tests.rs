@@ -51,6 +51,20 @@ async fn browsers_ask_for_pages_again_and_keep_them_out_of_frames() {
     }
 }
 
+#[tokio::test]
+async fn a_request_that_cannot_be_read_gets_a_plain_answer() {
+    let server = server("unreadable");
+    let mut admin = Browser::admin(&server).await;
+    let product = json!({"name": "Fern", "type": "Plants", "height_cm": 48, "price": 12.5});
+    let (status, body) = admin.post("/api/admin/shops/1/products", product).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().is_some_and(|text| !text.contains("deserialize")), "{body}");
+    assert!(body["cause"].as_str().is_some_and(|text| text.contains("12.5")), "{body}");
+    // Refusals with a reason of their own keep it.
+    let (_, body) = admin.post("/api/admin/shops/1/products", json!({"name": "Fern"})).await;
+    assert_eq!(body["error"], "Category is required.");
+}
+
 #[test]
 fn new_shopper_sees_catalog_order() {
     let app = test_app();

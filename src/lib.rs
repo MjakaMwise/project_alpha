@@ -142,6 +142,20 @@ async fn on_its_own_thread(request: Request, next: Next) -> Response {
         })
 }
 
+/// Every refusal looks the same to the pages. A request that cannot be read at all, for example a
+/// price with a decimal point, gets a sentence for people too; the technical cause stands beside it.
+async fn plain_refusals(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let json = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind == "application/json");
+    if json || !response.status().is_client_error() {
+        return response;
+    }
+    let status = response.status();
+    let cause = axum::body::to_bytes(response.into_body(), 10_000).await.unwrap_or_default();
+    let message = "The shop could not read that. Check what you entered and try again.";
+    (status, Json(json!({ "error": message, "cause": String::from_utf8_lossy(&cause) }))).into_response()
+}
+
 fn valid_id(id: &str) -> bool {
     (12..=64).contains(&id.len())
         && id
@@ -410,7 +424,8 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         .route("/api/admin/users/{id}", put(admin::update_user))
         .route("/api/admin/users/{id}/reset-link", post(admin::reset_link))
         .route("/api/admin/uploads", post(admin::upload).layer(DefaultBodyLimit::max(MAX_BODY)))
-        .layer(middleware::from_fn(on_its_own_thread));
+        .layer(middleware::from_fn(on_its_own_thread))
+        .layer(middleware::from_fn(plain_refusals));
     let mut router = Router::new()
         .route("/", get(|| async { Html(showroom()) }))
         .merge(api)
