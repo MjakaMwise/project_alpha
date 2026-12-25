@@ -30,7 +30,7 @@ These settings come from the environment or from `.env`:
 | `CUSTOMIZE_PUBLIC_URL` | The address customers use, for example `https://shop.example.com`. With https, cookies are only sent over https. |
 | `CUSTOMIZE_HOST`, `PORT` | Where the server listens. Default: `127.0.0.1` and `4173`. |
 | `CUSTOMIZE_DOMAIN` | The address without `https://`. Only for `docker compose`. |
-| `CUSTOMIZE_DEMO` | `1` marks every page as a try-out whose orders reach no shop. |
+| `CUSTOMIZE_DEMO` | `1` marks the shop as a try-out: the pages say that nobody receives the orders. |
 
 ## Put it online
 
@@ -120,7 +120,7 @@ CUSTOMIZE_SHOP_URL=https://shop.example.com ./dev.sh -a   # builds, installs and
 
 For this you need Android Studio. `./gradlew :app:assembleDebug` in the folder `android`, with the same setting, only builds the app: `android/app/build/outputs/apk/debug/app-debug.apk`. It runs from Android 8.0.
 
-**Without the address** the app is a try-out. It holds the pages and a small server of its own, works without internet, and says on every screen that no shop receives the orders. This build also needs Rust and the NDK **30.0.16248370** (it expects Linux x86_64), and once:
+**Without the address** the app is a try-out. It holds the pages and a small server of its own, works without internet, and the shop pages say that no shop receives the orders. This build also needs Rust and the NDK **30.0.16248370** (it expects Linux x86_64), and once:
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
