@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Shop admin · Customize</title>
-  <meta name="description" content="Manage Customize shops, products and accounts.">
+  <meta name="description" content="Manage shops, products, orders and accounts.">
   <link rel="stylesheet" href="pages.css">
   <script src="admin.js" defer></script>
 </head>
@@ -20,14 +20,14 @@
 
   <main class="admin">
     <section id="gate" class="gate" hidden>
-      <h1 id="gate-title">Admins only</h1>
+      <h1 id="gate-title">For shop owners and admins</h1>
       <p id="gate-text" class="hint"></p>
       <a id="gate-link" class="primary" href="auth.html?next=admin" style="display:inline-grid;place-items:center;min-height:44px;padding:0 18px;border-radius:999px;text-decoration:none">Log in</a>
     </section>
 
     <div id="console" hidden>
       <div class="admin-head">
-        <h1>Shop admin</h1>
+        <h1 id="console-title">Shop admin</h1>
         <div class="section-tabs" role="tablist" aria-label="Sections">
           <button type="button" role="tab" id="tab-shops" aria-selected="true" aria-controls="shops-view">Shops</button>
           <button type="button" role="tab" id="tab-orders" aria-selected="false" aria-controls="orders-view">Orders</button>
@@ -45,8 +45,8 @@
             </div>
           </div>
           <div class="table-wrap">
-            <table>
-              <thead><tr><th>Shop</th><th class="hide-narrow">Owner</th><th>Products</th><th>Status</th><th class="hide-narrow">Created</th><th><span hidden>Actions</span></th></tr></thead>
+            <table class="list">
+              <thead><tr><th>Shop</th><th class="hide-narrow">Owner</th><th class="hide-narrow">Products</th><th>Status</th><th class="hide-narrow">Created</th><th><span hidden>Actions</span></th></tr></thead>
               <tbody id="shop-rows"></tbody>
             </table>
           </div>
@@ -60,8 +60,8 @@
             </div>
           </div>
           <div class="table-wrap">
-            <table>
-              <thead><tr><th><span hidden>Image</span></th><th>Product</th><th class="hide-narrow">Category</th><th>Price</th><th class="hide-narrow">Height</th><th><span hidden>Actions</span></th></tr></thead>
+            <table class="list">
+              <thead><tr><th><span hidden>Image</span></th><th>Product</th><th class="hide-narrow">Category</th><th>Price</th><th>In stock</th><th><span hidden>Actions</span></th></tr></thead>
               <tbody id="product-rows"></tbody>
             </table>
           </div>
@@ -79,17 +79,19 @@
           </div>
           <div class="filters">
             <label>Status<select id="order-status"><option value="">All</option><option value="active">In progress (confirmed to out for delivery)</option><option value="placed">Placed</option><option value="confirmed">Confirmed</option><option value="preparing">Preparing</option><option value="out_for_delivery">Out for delivery</option><option value="delivered">Delivered</option><option value="cancelled">Cancelled</option></select></label>
+            <label>Payment<select id="order-payment"><option value="">All</option><option value="submitted">Code to check</option><option value="unpaid">Not paid</option><option value="paid">Paid</option><option value="refund_due">Refund due</option><option value="refunded">Refunded</option></select></label>
             <label>Shop<select id="order-shop"><option value="">All shops</option></select></label>
             <label>From<input id="order-from" type="date"></label>
             <label>To<input id="order-to" type="date"></label>
             <button id="order-clear" class="small" type="button">Clear filters</button>
           </div>
           <div class="table-wrap">
-            <table>
-              <thead><tr><th>Order</th><th class="hide-narrow">Placed</th><th>Customer</th><th class="hide-narrow">Items</th><th>Total</th><th>Status</th></tr></thead>
+            <table class="list">
+              <thead><tr><th>Order</th><th class="hide-narrow">Placed</th><th>Customer</th><th class="hide-narrow">Items</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead>
               <tbody id="order-rows"></tbody>
             </table>
           </div>
+          <button id="order-more" type="button" hidden>Show older orders</button>
         </section>
       </div>
 
@@ -102,7 +104,7 @@
             </div>
           </div>
           <div class="table-wrap">
-            <table>
+            <table class="list">
               <thead><tr><th>Name</th><th>Email</th><th>Role</th><th class="hide-narrow">Joined</th><th><span hidden>Actions</span></th></tr></thead>
               <tbody id="user-rows"></tbody>
             </table>
@@ -118,8 +120,7 @@
       <p class="message" role="alert" hidden></p>
       <div class="form-grid">
         <label>Name<input name="name" required maxlength="80"></label>
-        <label>Web address<input name="slug" maxlength="60" placeholder="made from the name" pattern="[a-z0-9-]+"></label>
-        <label class="wide">Description<textarea name="description" maxlength="500"></textarea></label>
+        <label class="wide">Notes for admins<textarea name="description" maxlength="500"></textarea></label>
         <label>Owner<select name="owner_id"><option value="">No owner</option></select></label>
         <label>Status<select name="status"><option value="active">Active</option><option value="suspended">Suspended</option></select></label>
       </div>
@@ -141,18 +142,48 @@
         <datalist id="categories"><option value="Plants"><option value="Flowers"><option value="Vases"><option value="Planters"><option value="Stands"><option value="Hanging"><option value="Dried"><option value="Room sets"></datalist>
         <label>Price (KSh)<input name="price" type="number" min="1" max="10000000" step="1" required></label>
         <label>Height (cm)<input name="height_cm" type="number" min="5" max="300" step="1" required></label>
+        <label>In stock<input name="stock" type="number" min="0" max="1000000" step="1" placeholder="not counted"></label>
         <label>Vessel<input name="vessel" maxlength="80" placeholder="Ivory ceramic pot"></label>
         <label>Size label<input name="size" maxlength="40" placeholder="made from the height"></label>
         <label>Light / care<input name="light" maxlength="80" placeholder="Bright indirect light"></label>
-        <label>Room scale<input name="scale" type="number" min="0.05" max="1" step="0.01" value="0.3"></label>
         <label class="wide">Description<textarea name="description" maxlength="500"></textarea></label>
         <label class="wide">Tags (comma separated)<input name="tags" placeholder="green, foliage, ceramic"></label>
-        <label class="wide">Image<input name="image" maxlength="300" placeholder="uploads/… or assets/orchid.webp or https://…"></label>
-        <label class="wide">Upload an image (PNG, JPEG or WebP, up to 5 MB)<input name="file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+        <label class="wide">Picture (PNG, JPEG or WebP, up to 5 MB)<input name="file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+        <img id="product-preview" class="product-preview" alt="The picture of this product" hidden>
+        <p class="hint wide">Needed, because customers place it into a photo of their room. A plant cut out on a transparent background (PNG or WebP) looks best.</p>
+        <details class="wide">
+          <summary>More</summary>
+          <div class="form-grid">
+            <label class="wide">Address of a picture instead of a file<input name="image" maxlength="300" placeholder="https://…"></label>
+            <label class="wide">Size in a room without a set scale, from 0.05 to 1<input name="scale" type="number" min="0.05" max="1" step="0.01" value="0.3"></label>
+          </div>
+        </details>
       </div>
+      <p class="hint">With a number in stock, every order takes its pieces away and the last one is sold once. Leave it empty for products you always have.</p>
       <div class="form-actions">
         <button type="button" data-close>Cancel</button>
         <button class="primary" type="submit">Save product</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="payment-dialog" aria-labelledby="payment-dialog-title">
+    <form id="payment-form" method="dialog" novalidate>
+      <h2 id="payment-dialog-title">Payment and delivery</h2>
+      <p class="message" role="alert" hidden></p>
+      <p class="hint">Customers pay you directly. Try the number yourself before you save: money sent to a wrong number is hard to get back.</p>
+      <div class="form-grid">
+        <label>M-Pesa<select name="mpesa_kind"><option value="">No M-Pesa</option><option value="till">Till (Buy Goods)</option><option value="paybill">Paybill</option></select></label>
+        <label data-mpesa>Till or paybill number<input name="mpesa_number" inputmode="numeric" maxlength="12"></label>
+        <label data-paybill>Account number<input name="mpesa_account" maxlength="30" placeholder="the number of the order"></label>
+        <label data-mpesa>Name that M-Pesa shows<input name="mpesa_name" maxlength="80"></label>
+        <label>Delivery cost (KSh)<input name="delivery_fee" type="number" min="0" max="1000000" step="1" placeholder="agreed with the customer"></label>
+        <label class="check wide"><input name="on_delivery" type="checkbox"> Customers may pay when the order is delivered</label>
+      </div>
+      <p class="hint">0 means free delivery. Without a delivery cost, you agree on it with each customer.</p>
+      <div class="form-actions">
+        <button type="button" data-close>Cancel</button>
+        <button class="primary" type="submit">Save</button>
       </div>
     </form>
   </dialog>
@@ -162,7 +193,7 @@
       <div class="panel-head"><h2 id="order-dialog-title">Order</h2><button type="button" class="small" data-close aria-label="Close">Close</button></div>
       <div id="order-detail"></div>
       <div id="order-actions" class="order-actions">
-        <label class="wide">Note (optional, shown in the order history)<textarea id="order-note" maxlength="300" rows="2"></textarea></label>
+        <label class="wide">Note (optional, the customer can read it)<textarea id="order-note" maxlength="300" rows="2"></textarea></label>
         <p class="message" role="alert" hidden></p>
         <div class="form-actions">
           <button id="order-cancel" class="danger" type="button">Cancel order</button>
@@ -177,7 +208,7 @@
       <h2 id="confirm-title">Are you sure?</h2>
       <p id="confirm-text" class="hint"></p>
       <div class="form-actions">
-        <button value="cancel" type="submit">Cancel</button>
+        <button value="cancel" type="submit">Go back</button>
         <button id="confirm-yes" class="primary" value="yes" type="submit">Confirm</button>
       </div>
     </form>
