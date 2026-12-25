@@ -184,7 +184,11 @@ async fn a_practice_run_checks_everything_and_orders_nothing() {
     assert_eq!(status, StatusCode::CONFLICT, "practice behaves like the real thing");
     assert!(guest.orders().await.is_empty());
     assert_eq!(stock(&server, "orchid"), Some(3));
-    let list = Browser::admin(&server).await.get("/api/admin/orders").await;
+    let mut admin = Browser::admin(&server).await;
+    with_till(&mut admin, true).await;
+    let (status, view) = guest.order("order-ref-0001", &[("orchid", 1)], json!({"practice": true})).await;
+    assert_eq!(status, StatusCode::OK, "no way to pay needs to be chosen: {view}");
+    let list = admin.get("/api/admin/orders").await;
     assert_eq!((&list["orders"], &list["counts"]["total"]), (&json!([]), &json!(0)));
 }
 

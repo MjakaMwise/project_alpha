@@ -317,6 +317,15 @@ pub fn place(tx: &Transaction, visitor: &Visitor, checkout: Checkout) -> Result<
     if !cart.problems.is_empty() {
         return Err(cart.problems.remove(0).into());
     }
+    let total = cart.total();
+    if checkout.expected_total.is_some_and(|expected| expected != total) {
+        let message = "Prices have changed since you opened the checkout. Look at the new total and order again.";
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": message, "total": total }))));
+    }
+    // Nothing is paid in a practice, so there is nothing to choose either.
+    if checkout.practice {
+        return Ok(Outcome::Practice(cart.json()));
+    }
     let mut methods = Vec::new();
     for part in &cart.parts {
         let asked = checkout.payments.get(&part.shop_id.to_string());
@@ -324,14 +333,6 @@ pub fn place(tx: &Transaction, visitor: &Visitor, checkout: Checkout) -> Result<
             let message = format!("Choose how to pay {}.", part.shop);
             (StatusCode::BAD_REQUEST, Json(json!({ "error": message, "shop_id": part.shop_id })))
         })?);
-    }
-    let total = cart.total();
-    if checkout.expected_total.is_some_and(|expected| expected != total) {
-        let message = "Prices have changed since you opened the checkout. Look at the new total and order again.";
-        return Err((StatusCode::CONFLICT, Json(json!({ "error": message, "total": total }))));
-    }
-    if checkout.practice {
-        return Ok(Outcome::Practice(cart.json()));
     }
 
     take_stock(tx, &cart)?;
