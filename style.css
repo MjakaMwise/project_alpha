@@ -496,11 +496,11 @@ body.immersive #notice { top: calc(env(safe-area-inset-top, 0px) + 72px); bottom
 /* Try in room, room cart bar, and the desktop layout. */
 .shop-item { position: relative; display: flex; flex-direction: column; gap: 8px; }
 .try-in-room { border: 0; border-radius: 12px; padding: 9px 10px; background: var(--lime); color: var(--ink); font: 600 13px/1 system-ui, sans-serif; cursor: pointer; }
-.room-cart { position: absolute; z-index: 4; left: 12px; right: 12px; bottom: 76px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 16px; background: var(--ink); border: 1px solid var(--line); box-shadow: 0 10px 30px #00000066; max-width: 520px; margin-inline: auto; }
+.room-cart { width: min(100% - 24px, 520px); pointer-events: auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 16px; background: var(--ink); border: 1px solid var(--line); box-shadow: 0 10px 30px #00000066; margin: 16px auto 0; }
 .room-cart[hidden] { display: none; }
 .room-cart span { font: 14px/1.2 system-ui, sans-serif; color: var(--ivory); }
 .room-cart button { flex: none; }
-@media (min-width: 900px) { .room-cart { bottom: 24px; } }
+.room-cart:not([hidden]) + .angle-strip { padding-top: 10px; }
 
 /* Quick tour */
 .tour { position: fixed; inset: 0; z-index: 50; }
