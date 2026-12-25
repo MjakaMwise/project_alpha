@@ -406,15 +406,18 @@ pub fn ensure_admin(conn: &Connection, credentials: Option<(String, String)>) ->
         eprintln!("CUSTOMIZE_ADMIN_EMAIL must be an email and CUSTOMIZE_ADMIN_PASSWORD 8-128 characters. No admin was created.");
         return Ok(());
     }
-    let promoted = conn.execute("UPDATE users SET role = 'admin' WHERE email = ?1", [&email])?;
+    // Anybody can sign up with any email. The password written on the server decides who the admin is.
+    let password = hash_password(&password);
+    let promoted = conn.execute("UPDATE users SET role = 'admin', password_hash = ?1 WHERE email = ?2", params![password, email])?;
     if promoted == 0 {
         conn.execute(
             "INSERT INTO users (name, email, password_hash, role, created_at) VALUES ('Admin', ?1, ?2, 'admin', ?3)",
-            params![email, hash_password(&password), store::now()],
+            params![email, password, store::now()],
         )?;
         println!("Created admin account {email}.");
     } else {
-        println!("Made existing account {email} an admin (its password was not changed).");
+        conn.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email = ?1)", [&email])?;
+        println!("Made the account {email} an admin, with the password from the settings.");
     }
     Ok(())
 }

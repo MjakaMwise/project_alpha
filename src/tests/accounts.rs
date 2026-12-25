@@ -197,3 +197,23 @@ async fn an_admin_who_is_locked_out_gets_a_link_on_the_server() {
     admin.get("/api/admin/users").await;
     assert!(crate::reset_link(Server::settings(&server.dir, server.postgres.as_deref()), "nobody@example.com").is_err());
 }
+
+#[tokio::test]
+async fn the_password_in_the_settings_belongs_to_the_first_admin() {
+    let mut server = server("first-admin");
+    server.database().get().expect("database").execute("DELETE FROM users", []).expect("no admin yet");
+    let mut early = Browser::new(&server);
+    early.sign_up("admin@example.com").await;
+
+    server.router = server.twin();
+    early.router = server.router.clone();
+    assert_eq!(early.get("/api/auth/me").await["user"], Value::Null, "whoever signed up with this email is logged out");
+    let (status, _) = early.post("/api/auth/login", json!({"email": "admin@example.com", "password": "green-leaves"})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let mut admin = Browser::admin(&server).await;
+    admin.get("/api/admin/users").await;
+
+    // From now on the settings change nothing: the admin stays logged in after a restart.
+    admin.router = server.twin();
+    admin.get("/api/admin/users").await;
+}

@@ -23,7 +23,7 @@ These settings come from the environment or from `.env`:
 
 | Setting | What it does |
 | --- | --- |
-| `CUSTOMIZE_ADMIN_EMAIL`, `CUSTOMIZE_ADMIN_PASSWORD` | Create the first admin when there is none. An existing account with this email becomes the admin and keeps its password. |
+| `CUSTOMIZE_ADMIN_EMAIL`, `CUSTOMIZE_ADMIN_PASSWORD` | Create the first admin when there is none. An account that already has this email becomes the admin, with this password. |
 | `CUSTOMIZE_DATA` | Folder for `customize.db` and uploaded pictures. Default: `data`. |
 | `CUSTOMIZE_DATABASE_URL` | PostgreSQL instead of `customize.db`, see [supabase/README.md](supabase/README.md). |
 | `CUSTOMIZE_PUBLIC_URL` | The address customers use, for example `https://shop.example.com`. With https, cookies are only sent over https. |
@@ -62,7 +62,7 @@ Another web server works too. Set `CUSTOMIZE_PUBLIC_URL`, pass requests on to po
 
 **Roles.** Admins manage every shop, all orders and the users. A shop owner manages the products, orders and payment settings of their own shops and sees nothing of the others. An admin makes someone a shop owner by choosing them as the owner of a shop.
 
-**Passwords.** There is no mail service. An admin makes a link for a new password in the user list and sends it to the person, for example by WhatsApp. It works once, within 24 hours.
+**Passwords.** There is no mail service. An admin makes a link for a new password in the user list and sends it to the person, for example by WhatsApp. It works once, within 24 hours. Make sure you know who is asking: whoever opens the link gets into the account.
 
 **Walkthrough.** The guided tour ends with a practice order: everything is checked, nothing is ordered.
 
