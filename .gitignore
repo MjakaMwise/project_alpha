@@ -27,3 +27,4 @@ key.properties
 __pycache__/
 *.py[cod]
 *.backup
+/tests/node_modules/

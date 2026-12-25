@@ -35,8 +35,17 @@ fn every_product_has_a_real_height() {
 }
 
 #[test]
-fn the_shop_page_knows_that_a_server_delivered_it() {
-    assert!(showroom().contains("<html data-server lang="));
+fn only_a_shop_to_try_out_is_marked() {
+    assert!(showroom(true).contains("<html data-demo lang="));
+    assert!(showroom(false).contains("<html lang="));
+}
+
+#[test]
+fn a_whatsapp_number_fits_into_a_link() {
+    for text in ["0712 345 678", "+254 712-345-678", "254712345678", "00254712345678"] {
+        assert_eq!(whatsapp_number(text).as_deref(), Some("254712345678"), "{text}");
+    }
+    assert_eq!(whatsapp_number("ask us"), None);
 }
 
 #[tokio::test]
@@ -149,6 +158,7 @@ impl Server {
             admin: Some(("admin@example.com".into(), "admin-password".into())),
             database_url: postgres.map(String::from),
             public_url: None,
+            ..Default::default()
         }
     }
 

@@ -27,6 +27,21 @@ async fn signup_me_logout_and_login() {
 }
 
 #[tokio::test]
+async fn a_new_name_stays_with_the_account() {
+    let server = server("rename");
+    let (_, cookie, _) = call(&server, "POST", "/api/auth/signup", None, Some(json!({"name": "Amani", "email": "amani@example.com", "password": "green-leaves"}))).await;
+    let cookie = cookie.expect("cookie");
+    let (status, _, _) = call(&server, "PUT", "/api/auth/me", Some(&cookie), Some(json!({"name": "  Amani W. "}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, me) = call(&server, "GET", "/api/auth/me", Some(&cookie), None).await;
+    assert_eq!(me["user"]["name"], "Amani W.");
+    let (status, _, _) = call(&server, "PUT", "/api/auth/me", Some(&cookie), Some(json!({"name": " "}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = call(&server, "PUT", "/api/auth/me", None, Some(json!({"name": "Nobody"}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn signup_rejects_bad_input() {
     let server = server("bad-input");
     for body in [

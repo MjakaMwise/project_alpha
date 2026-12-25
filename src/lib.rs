@@ -84,6 +84,7 @@ struct App {
     // The public address starts with https://.
     https: bool,
     limits: limits::Limits,
+    whatsapp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -316,6 +317,10 @@ pub struct Settings {
     pub database_url: Option<String>,
     /// The address customers use, for example https://shop.example.com.
     pub public_url: Option<String>,
+    /// WhatsApp number of the shop, for questions and forgotten passwords. Digits only.
+    pub whatsapp: Option<String>,
+    /// A shop to try out: every page says that no real shop receives the orders.
+    pub demo: bool,
 }
 
 impl Settings {
@@ -330,6 +335,8 @@ impl Settings {
             // Set but empty stays visible: it is a mistake, not a wish for the local file.
             database_url: std::env::var("CUSTOMIZE_DATABASE_URL").ok(),
             public_url: get("CUSTOMIZE_PUBLIC_URL").map(|url| url.trim_end_matches('/').to_string()),
+            whatsapp: get("CUSTOMIZE_WHATSAPP").and_then(|number| whatsapp_number(&number)),
+            demo: get("CUSTOMIZE_DEMO").is_some_and(|value| value == "1"),
         }
     }
 
@@ -377,16 +384,29 @@ pub fn backup(settings: Settings, to: &Path) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// The shop page. The mark tells api.js that orders go to a real shop. The server inside the Android
-/// app leaves it out: nobody would see the orders it keeps on the phone.
-fn showroom() -> String {
+/// The shop page. In a shop to try out it carries a mark, so that it never promises a delivery.
+fn showroom(demo: bool) -> String {
     let page = include_str!("../index.html");
-    if cfg!(target_os = "android") { page.into() } else { page.replacen("<html", "<html data-server", 1) }
+    if demo { page.replacen("<html", "<html data-demo", 1) } else { page.into() }
+}
+
+/// 0712 345 678 or +254 712 345 678, the way WhatsApp links want it: 254712345678.
+fn whatsapp_number(text: &str) -> Option<String> {
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    let number = match digits.strip_prefix('0') {
+        Some(local) if !text.trim().starts_with('+') && !local.starts_with('0') => format!("254{local}"),
+        _ => digits.trim_start_matches('0').to_string(),
+    };
+    let fits = (9..=15).contains(&number.len());
+    if !fits {
+        eprintln!("CUSTOMIZE_WHATSAPP is not a phone number, so the pages do not show it.");
+    }
+    fits.then_some(number)
 }
 
 fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
     let db = settings.open()?;
-    let Settings { root, data, admin, public_url, .. } = settings;
+    let Settings { root, data, admin, public_url, whatsapp, demo, .. } = settings;
     auth::ensure_admin(&*db.get()?, admin)?;
     let guest_secret = visitor::guest_secret(&*db.get()?)?;
     let uploads = data.join("uploads");
@@ -396,6 +416,7 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         guest_secret,
         https: public_url.is_some_and(|url| url.starts_with("https://")),
         limits: Default::default(),
+        whatsapp,
     });
     let api = Router::new()
         .route("/api/catalog", get(catalog))
@@ -404,7 +425,7 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         .route("/api/auth/signup", post(auth::signup))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
-        .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/me", get(auth::me).put(auth::rename))
         .route("/api/auth/reset", post(auth::reset))
         .route("/api/auth/reset/check", post(auth::check_reset))
         .route("/api/admin/shops", get(admin::list_shops).post(admin::create_shop))
@@ -427,7 +448,7 @@ fn router(settings: Settings) -> Result<Router, Box<dyn std::error::Error>> {
         .layer(middleware::from_fn(on_its_own_thread))
         .layer(middleware::from_fn(plain_refusals));
     let mut router = Router::new()
-        .route("/", get(|| async { Html(showroom()) }))
+        .route("/", get(move || async move { Html(showroom(demo)) }))
         .merge(api)
         .route("/login", get(|| async { Redirect::to("/auth.html") }))
         .route("/signup", get(|| async { Redirect::to("/auth.html?mode=signup") }))
@@ -504,7 +525,7 @@ mod android {
             return Ok(());
         }
         let data = database.parent().map(PathBuf::from).unwrap_or_default();
-        let app = router(Settings::from_env(root, data)).map_err(|e| e.to_string())?;
+        let app = router(Settings { demo: true, ..Settings::from_env(root, data) }).map_err(|e| e.to_string())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

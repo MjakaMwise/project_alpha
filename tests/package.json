@@ -1,0 +1,11 @@
+{
+  "name": "customize-page-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "cargo build --locked && node --test --test-concurrency=2"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

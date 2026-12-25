@@ -164,7 +164,7 @@ fn shop_fields(conn: &Connection, input: ShopInput) -> Result<(String, String, S
 fn slug_taken(result: rusqlite::Result<usize>) -> Result<usize, ApiError> {
     match result {
         Err(rusqlite::Error::SqliteFailure(failure, _)) if failure.code == rusqlite::ErrorCode::ConstraintViolation => {
-            Err(error(StatusCode::CONFLICT, "Another shop already uses that web address."))
+            Err(error(StatusCode::CONFLICT, "There is already a shop with this name."))
         }
         other => other.map_err(db_error),
     }

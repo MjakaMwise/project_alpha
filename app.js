@@ -9,9 +9,11 @@ const placement = get('placement');
 const modal = get('modal');
 const content = get('modal-content');
 const itemSheet = get('item-sheet');
+get('demo-note').hidden = !window.customizeDemo;
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 // Shops can give a product its own image (an upload or URL); otherwise it is assets/<id>.webp.
-const productImage = (id) => productById(id)?.image || 'assets/' + id + '.webp';
+// `known` helps with a product that is no longer in the catalog but still stands in a room.
+const productImage = (id, known) => (productById(id) || known)?.image || 'assets/' + id + '.webp';
 const money = (amount) => 'KSh ' + new Intl.NumberFormat('en-KE').format(amount);
 const scenes = [
   { label: 'Living room', src: 'assets/room.webp' },
@@ -50,7 +52,7 @@ function announce(message) {
   get('notice').textContent = message;
   get('notice').hidden = false;
   clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => { get('notice').hidden = true; }, 2000);
+  noticeTimer = setTimeout(() => { get('notice').hidden = true; }, Math.max(2000, message.length * 60));
 }
 
 async function request(path, activity) {
@@ -88,6 +90,10 @@ function dialog(title, ...children) {
 }
 
 const productById = (id) => profile?.products.find((product) => product.id === id);
+
+// Only products that the shop counts have a number in stock.
+const mostOf = (product) => Math.min(99, product.stock ?? 99);
+const stockNote = (product) => product.stock === 0 ? 'Sold out' : product.stock <= 5 ? 'Only ' + product.stock + ' left' : '';
 const isSaved = (id) => Boolean(profile?.saved.includes(id));
 
 /* ---------- saving ---------- */
@@ -158,12 +164,7 @@ const orderStatuses = ['placed', 'confirmed', 'preparing', 'out_for_delivery', '
 const statusLabel = { placed: 'Placed', confirmed: 'Confirmed', preparing: 'Preparing', out_for_delivery: 'Out for delivery', delivered: 'Delivered', cancelled: 'Cancelled' };
 const when = (seconds) => new Date(seconds * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
-async function orderApi(path, body) {
-  const response = await fetch('api/orders/' + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || 'Could not reach Customize. Try again.');
-  return data;
-}
+const orderApi = (path, body) => request('orders/' + path, body);
 
 function field(labelText, input, hint) {
   const label = element('label', 'checkout-field');
@@ -172,35 +173,51 @@ function field(labelText, input, hint) {
   return label;
 }
 
+const paymentNames = { mpesa: 'M-Pesa', on_delivery: 'On delivery' };
+
 // How an order is paid, in one line.
 function payLine(order) {
   const { method, mpesa } = order.payment;
   if (method === 'on_delivery') return 'Pay ' + money(order.total) + ' when it is delivered.';
-  if (!mpesa) return '';
-  return 'Pay ' + money(order.total) + ' by M-Pesa to ' + mpesa.kind + ' ' + mpesa.number +
-    (mpesa.account ? ', account ' + mpesa.account : '') + (mpesa.name ? ' (' + mpesa.name + ')' : '') + '.';
+  return mpesa ? 'Pay ' + money(order.total) + ' with M-Pesa to ' + mpesa.kind + ' ' + mpesa.number + '.' : '';
+}
+
+function priceRow(label, value, className) {
+  const row = element('div', className);
+  row.append(element('span', '', label), element('span', '', value));
+  return row;
+}
+
+// Goods, delivery and total of one shop, for the checkout and for an order.
+function priceRows(part) {
+  const rows = element('div', 'cart-summary');
+  rows.append(priceRow('Products', money(part.goods)),
+    priceRow('Delivery', part.delivery_fee === null ? 'Agreed with the shop' : part.delivery_fee ? money(part.delivery_fee) : 'Free'),
+    priceRow(part.delivery_fee === null ? 'Total without delivery' : 'Total', money(part.total), 'cart-total-line'));
+  return rows;
+}
+
+// The same cart keeps its reference until the order is placed. When an answer gets lost on the way,
+// ordering again then finds the first order instead of placing a second one.
+function checkoutReference(items) {
+  const cart = JSON.stringify(items);
+  try {
+    const open = JSON.parse(sessionStorage.getItem('customize-checkout'));
+    if (open?.cart === cart) return open.id;
+  } catch {}
+  const id = crypto.randomUUID();
+  try { sessionStorage.setItem('customize-checkout', JSON.stringify({ id, cart })); } catch {}
+  return id;
 }
 
 function openCheckout() {
-  const lines = cartLines();
-  if (!lines.length) return;
+  if (!cartLines().length) return;
   // In the walkthrough everything is checked as usual, but nothing is ordered.
   const practice = wtState.on;
   const demo = !practice && window.customizeDemo;
-  const orderId = crypto.randomUUID();
-  const total = lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0);
-  const summary = element('div', 'order-lines');
-  for (const { product, quantity } of lines) {
-    const row = element('div', 'order-product');
-    const image = new Image();
-    image.src = productImage(product.id);
-    image.alt = '';
-    const detail = element('div');
-    detail.append(element('h3', '', product.name), element('p', '', quantity + ' × ' + money(product.price)),
-      element('strong', '', money(product.price * quantity)));
-    row.append(image, detail);
-    summary.append(row);
-  }
+  const cartItems = () => cartLines().map(({ product, quantity }) => ({ product_id: product.id, quantity }));
+  const chosen = {};
+  let quote;
 
   // Delivery details, remembered on this device for next time.
   let saved = {};
@@ -218,17 +235,92 @@ function openCheckout() {
   const phone = input('phone', 'tel', saved.phone, { autocomplete: 'tel', maxLength: 20, required: true, placeholder: '0712 345 678' });
   const address = input('address', 'text', saved.address, { autocomplete: 'street-address', maxLength: 200, required: true, placeholder: 'Estate, street, building' });
   const note = input('note', 'textarea', '', { maxLength: 300, rows: 2, placeholder: 'Gate code, landmark, best time to call' });
+  const summary = element('div', 'checkout-shops');
   const form = element('form', 'checkout-form');
   form.noValidate = true;
   form.append(element('h3', '', 'Delivery details'), field('Name', name), field('Phone', phone),
     field('Delivery address or area', address), field('Note for the rider (optional)', note));
-
-  const feedback = element('p');
+  const feedback = element('p', 'checkout-feedback');
   feedback.setAttribute('role', 'status');
-  const confirm = button('Place ' + (practice ? 'practice order' : demo ? 'demo order' : 'order') + ' · ' + money(total), 'primary', async () => {
+  const confirmText = 'Place ' + (practice ? 'practice order' : demo ? 'try-out order' : 'order');
+  const confirm = button(confirmText, 'primary', place);
+
+  // The ways to pay one shop. With only one way there is nothing to choose.
+  function paymentChoice(shop) {
+    const { mpesa, on_delivery: onDelivery } = shop.payment;
+    if (practice) return null;
+    if (!(mpesa && onDelivery)) {
+      return demo ? null : element('p', 'checkout-note', mpesa ? 'You pay with M-Pesa after ordering. Your order shows how.' : 'You pay when it is delivered.');
+    }
+    const group = element('fieldset', 'pay-choice');
+    group.append(element('legend', '', 'How do you want to pay' + (quote.shops.length > 1 ? ' ' + shop.name : '') + '?'));
+    for (const [value, text] of [['mpesa', 'M-Pesa, after ordering'], ['on_delivery', 'When it is delivered']]) {
+      const label = element('label');
+      const radio = element('input');
+      radio.type = 'radio';
+      radio.name = 'pay-' + shop.id;
+      radio.value = value;
+      radio.checked = chosen[shop.id] === value;
+      radio.addEventListener('change', () => { chosen[shop.id] = value; feedback.textContent = ''; });
+      label.append(radio, element('span', '', text));
+      group.append(label);
+    }
+    return group;
+  }
+
+  // A product that cannot be ordered like this, with the button that solves it.
+  function problemRow(problem) {
+    const row = element('div', 'checkout-problem');
+    row.append(element('p', '', problem.error), button(problem.stock ? 'Take ' + problem.stock : 'Take it out of the cart', 'quiet', () => {
+      setQuantity(problem.product_id, problem.stock || 0);
+      if (cartLines().length) return update();
+      modal.close();
+      showPage('cart');
+    }));
+    return row;
+  }
+
+  function draw() {
+    const several = quote.shops.length > 1;
+    summary.replaceChildren(...quote.problems.map(problemRow), ...quote.shops.map((shop) => {
+      const part = element('section', 'checkout-shop');
+      if (several) part.append(element('h3', '', shop.name));
+      const lines = element('div', 'order-lines');
+      for (const line of shop.lines) {
+        const row = element('div', 'order-product');
+        const detail = element('div');
+        detail.append(element('h3', '', line.name), element('p', '', line.quantity + ' × ' + money(line.price)), element('strong', '', money(line.amount)));
+        row.append(shopImage(productImage(line.product_id, line), ''), detail);
+        lines.append(row);
+      }
+      part.append(lines, priceRows(shop), paymentChoice(shop) || '');
+      return part;
+    }));
+    if (several) summary.append(element('p', 'checkout-note', 'Every shop delivers and is paid by itself, so this becomes ' + quote.shops.length + ' orders.'));
+    confirm.textContent = confirmText + ' · ' + money(quote.total);
+    confirm.disabled = quote.problems.length > 0;
+  }
+
+  // Names, prices, stock and delivery cost as the shops have them right now.
+  async function update(message = '') {
+    confirm.disabled = true;
+    feedback.textContent = message || 'Checking prices…';
+    try {
+      quote = await orderApi('quote', { items: cartItems() });
+      draw();
+      feedback.textContent = message;
+    } catch (error) {
+      feedback.replaceChildren(error.message + ' ', button('Try again', 'quiet', () => update()));
+    }
+  }
+
+  async function place() {
+    if (confirm.disabled) return;
     const delivery = { name: name.value.trim(), phone: phone.value.trim(), address: address.value.trim(), note: note.value.trim() };
     const digits = delivery.phone.replace(/\D/g, '').length;
-    const problem = !delivery.name ? [name, 'Enter the name for the delivery.']
+    const open = [...summary.querySelectorAll('.pay-choice')].find((group) => !group.querySelector(':checked'));
+    const problem = open ? [open.querySelector('input'), 'Choose how you want to pay.']
+      : !delivery.name ? [name, 'Enter the name for the delivery.']
       : digits < 9 || digits > 15 ? [phone, 'Enter a phone number, for example 0712 345 678.']
       : !delivery.address ? [address, 'Enter the delivery address or area.'] : null;
     if (problem) {
@@ -238,48 +330,64 @@ function openCheckout() {
     }
     confirm.disabled = true;
     feedback.textContent = 'Placing your order…';
+    if (!practice) {
+      try { localStorage.setItem('customize-delivery', JSON.stringify({ name: delivery.name, phone: delivery.phone, address: delivery.address })); } catch {}
+    }
+    const items = cartItems();
     try {
       const { placed = [] } = await record({
-        kind: 'cart_order', order_id: orderId, delivery, practice,
-        items: lines.map(({ product, quantity }) => ({ product_id: product.id, quantity })),
+        kind: 'cart_order', order_id: practice ? crypto.randomUUID() : checkoutReference(items),
+        delivery, practice, items, payments: chosen, expected_total: quote.total,
       });
       if (practice) {
         // The cart is what it was before the walkthrough.
         setCart(wtState.cart, wtState.cartRooms);
         wtState.practised = true;
       } else {
-        try { localStorage.setItem('customize-delivery', JSON.stringify({ name: delivery.name, phone: delivery.phone, address: delivery.address })); } catch {}
+        try { sessionStorage.removeItem('customize-checkout'); } catch {}
         setCart([], {});
       }
-      const recap = lines.length + (lines.length === 1 ? ' item' : ' items') + ' · ' + money(total) + ' · delivery to ' + delivery.address;
-      dialog(
-        practice ? 'Practice complete' : 'Order placed',
-        // Every shop in the cart gets an order of its own.
-        ...placed.flatMap((order) => [
-          element('p', 'order-number', order.number),
-          element('p', '', [placed.length > 1 ? order.shop?.name : '', demo ? '' : payLine(order)].filter(Boolean).join(': ')),
-        ]),
-        ...(demo && !placed.length ? [element('p', 'order-number', 'Reference ' + orderId.slice(0, 8).toUpperCase())] : []),
-        element('p', '', recap),
-        element('p', 'checkout-note', practice ? 'This was practice: nothing was ordered and nothing is paid.' : demo ? 'This is a demo: no payment is taken.' : 'Track it any time under Account › My orders.'),
-        ...(activeRoom ? [button('Back to your space', 'primary', () => {
-          modal.close();
-          openRoom(activeRoom, null, angleIndex, true);
-        })] : []),
-        ...(placed.length === 1 ? [button('Track this order', activeRoom ? 'quiet' : 'primary', () => openOrder(placed[0]))] : []),
-        button('Continue exploring', 'quiet', () => {
-          modal.close();
-          showPage('shop');
-        }),
-      );
-      content.querySelector('button').focus();
+      showPlaced(placed, { practice, demo });
     } catch (error) {
-      feedback.textContent = error.message;
+      if (error.product_id || error.total) return update(error.message);
+      const answered = error.status >= 400 && error.status < 500;
+      feedback.textContent = answered ? error.message : 'The shop did not answer. Press the button again: the same order is never placed twice.';
       confirm.disabled = false;
     }
-  });
+  }
   form.addEventListener('submit', (event) => { event.preventDefault(); confirm.click(); });
-  dialog('Checkout', summary, form, element('p', 'checkout-note', practice ? 'Practice: nothing is ordered and nothing is paid.' : demo ? 'Demo checkout: no payment is taken.' : 'You pay the shop directly. Your order shows how.'), confirm, feedback);
+  dialog('Checkout', summary, form,
+    ...(practice || demo ? [element('p', 'checkout-note', practice ? 'Practice: nothing is ordered and nothing is paid.' : demoText)] : []),
+    confirm, feedback);
+  update();
+}
+
+const demoText = 'This is a try-out: no shop receives the order and nothing is paid.';
+
+function showPlaced(placed, { practice, demo }) {
+  dialog(
+    practice ? 'Practice complete' : placed.length > 1 ? 'Orders placed' : 'Order placed',
+    // Every shop in the cart gets an order of its own.
+    ...placed.map((order) => {
+      const card = element('div', 'order-delivery');
+      const pays = order.payment.method === 'mpesa' && !demo;
+      card.append(...(placed.length > 1 ? [element('strong', '', order.shop.name)] : []), element('p', 'order-number', order.number),
+        element('p', '', demo ? money(order.total) : payLine(order)),
+        button(pays ? 'Pay and follow this order' : 'Follow this order', activeRoom && !pays ? 'quiet' : 'primary', () => openOrder(order)));
+      return card;
+    }),
+    element('p', 'checkout-note', practice ? 'This was practice: nothing was ordered and nothing is paid.'
+      : demo ? demoText : 'Your orders stay under Account › My orders. On another device, use the order number and your phone number.'),
+    ...(activeRoom ? [button('Back to your space', practice ? 'primary' : 'quiet', () => {
+      modal.close();
+      openRoom(activeRoom, null, angleIndex, true);
+    })] : []),
+    button('Continue shopping', 'quiet', () => {
+      modal.close();
+      showPage('shop');
+    }),
+  );
+  content.querySelector('button').focus();
 }
 
 /* ---------- order tracking ---------- */
@@ -304,19 +412,87 @@ function orderTimeline(order) {
   return list;
 }
 
-function openOrder(order) {
+// What to pay and how, or where the payment stands. `phone` belongs to an order found by its number.
+function paymentPart(order, phone) {
+  const { method, status, code, mpesa, events } = order.payment;
+  const box = element('div', 'order-delivery');
+  const say = (text) => box.append(element('p', '', text));
+  box.append(element('strong', '', 'Payment' + (paymentNames[method] ? ' · ' + paymentNames[method] : '')));
+  if (window.customizeDemo) say(demoText);
+  else if (status === 'paid') say('Paid. Thank you.' + (code ? ' M-Pesa code ' + code + '.' : ''));
+  else if (status === 'refund_due') say('The shop owes you a refund.' + (code ? ' Your M-Pesa code: ' + code + '.' : ''));
+  else if (status === 'refunded') say('The shop has sent your money back.');
+  else if (order.status === 'cancelled') return null;
+  else if (method === 'on_delivery') say(payLine(order));
+  else if (!mpesa) return null;
+  else {
+    const last = events.at(-1);
+    if (last?.status === 'unpaid') say('The shop did not find your payment' + (last.note ? ': ' + last.note : '.') + ' Check the code and send it again.');
+    if (status === 'submitted') say('You sent the code ' + code + '. The shop now checks that the money arrived.');
+    else {
+      const till = mpesa.kind === 'till';
+      const steps = element('ol', 'pay-steps');
+      const step = (text, value) => {
+        const item = element('li', '', text);
+        if (value) item.append(' ', element('strong', '', value));
+        steps.append(item);
+      };
+      step('In M-Pesa, open Lipa na M-Pesa and choose ' + (till ? 'Buy Goods and Services.' : 'Pay Bill.'));
+      step(till ? 'Till number:' : 'Business number:', mpesa.number);
+      if (!till) step('Account number:', mpesa.account);
+      step('Amount:', money(order.total));
+      if (mpesa.name) step('Before you enter your PIN, check that the name is', mpesa.name);
+      step('Then enter the code from the M-Pesa message here.');
+      box.append(steps);
+    }
+    box.append(codeForm(order, phone));
+  }
+  return box;
+}
+
+function codeForm(order, phone) {
+  const form = element('form', 'checkout-form');
+  form.noValidate = true;
+  const input = element('input');
+  input.name = 'code';
+  input.autocomplete = 'off';
+  input.autocapitalize = 'characters';
+  input.maxLength = 14;
+  input.placeholder = '10 letters and digits';
+  const feedback = element('p');
+  feedback.setAttribute('role', 'status');
+  const again = order.payment.status === 'submitted';
+  const send = element('button', again ? 'quiet' : 'primary', again ? 'Correct the code' : 'Send the code');
+  form.append(field(again ? 'Typed it wrong? Enter the right code' : 'M-Pesa code', input), send, feedback);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!input.value.trim()) { feedback.textContent = 'Enter the code from the M-Pesa message.'; return input.focus(); }
+    send.disabled = true;
+    try {
+      openOrder(await orderApi(order.number + '/payment', { code: input.value, phone }), phone);
+      renderAccountOrders();
+    } catch (error) {
+      feedback.textContent = error.message;
+      send.disabled = false;
+    }
+  });
+  return form;
+}
+
+// `phone` is given when the order was found by its number: then it may belong to someone else's device.
+function openOrder(order, phone) {
   const items = element('div', 'order-lines');
   for (const line of order.items) {
     const row = element('div', 'order-product');
-    row.append(shopImage(line.image || productImage(line.product_id), ''));
+    row.append(shopImage(productImage(line.product_id, line), ''));
     const detail = element('div');
-    detail.append(element('h3', '', line.name), element('p', '', line.quantity + ' × ' + money(line.price) + (line.shop_name ? ' · ' + line.shop_name : '')));
+    detail.append(element('h3', '', line.name), element('p', '', line.quantity + ' × ' + money(line.price)));
     row.append(detail);
     items.append(row);
   }
   const head = element('div', 'order-head');
-  head.append(element('span', 'order-badge ' + order.status, statusLabel[order.status]), element('span', '', 'Placed ' + when(order.created_at) + ' · ' + money(order.total)));
-  const parts = [head, orderTimeline(order), items];
+  head.append(element('span', 'order-badge ' + order.status, statusLabel[order.status]), element('span', '', 'Placed ' + when(order.created_at) + (order.shop ? ' · ' + order.shop.name : '')));
+  const parts = [head, orderTimeline(order), paymentPart(order, phone) || '', items, priceRows(order)];
   if (order.customer.address) {
     const where = element('div', 'order-delivery');
     where.append(element('strong', '', 'Delivery'), element('p', '', order.customer.name + ' · ' + order.customer.phone),
@@ -325,7 +501,7 @@ function openOrder(order) {
   }
   const feedback = element('p');
   feedback.setAttribute('role', 'status');
-  if (order.status === 'placed' && order.mine !== false) {
+  if (order.status === 'placed' && !phone) {
     const cancel = button('Cancel order', 'quiet order-cancel', async () => {
       if (cancel.dataset.sure !== '1') {
         cancel.dataset.sure = '1';
@@ -345,35 +521,41 @@ function openOrder(order) {
     parts.push(cancel);
   }
   parts.push(feedback);
+  if (shopWhatsApp) {
+    const ask = element('p', 'checkout-note', 'Questions about this order? ');
+    ask.append(window.customizeWhatsApp(shopWhatsApp, 'Order ' + order.number));
+    parts.push(ask);
+  }
   dialog('Order ' + order.number, ...parts);
 }
 
 async function renderAccountOrders() {
   const box = get('account-orders');
-  if (!window.customizeServer) {
-    const count = profile?.orders.length || 0;
-    box.replaceChildren(element('p', 'empty-state', count
-      ? count + (count === 1 ? ' demo order' : ' demo orders') + ' on this device. Order tracking needs the Customize server (log in or open with ?backend=server).'
-      : 'Orders you place appear here.'));
-    return;
-  }
   let orders;
   try { orders = (await orderApi('mine')).orders; } catch (error) {
     box.replaceChildren(element('p', 'empty-state', error.message));
-    return;
+    return null;
   }
   if (!orders.length) {
-    box.replaceChildren(element('p', 'empty-state', 'Orders you place appear here, with their delivery status.'));
-    return;
+    box.replaceChildren(element('p', 'empty-state', 'Orders you place on this device appear here. Ordered somewhere else? Tap Track an order.'));
+    return orders;
   }
-  box.replaceChildren(...orders.slice(0, 20).map((order) => {
+  const rows = orders.map((order) => {
     const row = button('', 'order-row', () => openOrder(order));
     const count = order.items.reduce((sum, line) => sum + line.quantity, 0);
     const text = element('span', 'order-row-text');
-    text.append(element('strong', '', order.number), element('small', '', when(order.created_at) + ' · ' + count + (count === 1 ? ' item' : ' items') + ' · ' + money(order.total)));
+    const toPay = order.payment.mpesa && order.payment.status === 'unpaid' && !window.customizeDemo ? ' · to pay' : '';
+    text.append(element('strong', '', order.number), element('small', '', when(order.created_at) + ' · ' + count + (count === 1 ? ' item' : ' items') + ' · ' + money(order.total) + toPay));
     row.append(text, element('span', 'order-badge ' + order.status, statusLabel[order.status]), element('span', 'room-row-go', '›'));
     return row;
-  }));
+  });
+  const first = rows.slice(0, 10);
+  box.replaceChildren(...first);
+  if (rows.length > first.length) {
+    const more = button('Show ' + (rows.length - first.length) + ' older orders', 'quiet', () => more.replaceWith(...rows.slice(first.length)));
+    box.append(more);
+  }
+  return orders;
 }
 
 get('track-order').addEventListener('click', () => {
@@ -396,11 +578,9 @@ get('track-order').addEventListener('click', () => {
     if (!number.value.trim() || !phone.value.trim()) { feedback.textContent = 'Enter the order number and phone.'; return; }
     find.disabled = true;
     try {
-      const order = await orderApi('lookup', { number: number.value, phone: phone.value });
-      order.mine = false;
-      openOrder(order);
+      openOrder(await orderApi('lookup', { number: number.value, phone: phone.value }), phone.value);
     } catch (error) {
-      feedback.textContent = window.customizeServer || error.message !== 'Could not reach Customize. Try again.' ? error.message : 'Order tracking needs the Customize server.';
+      feedback.textContent = error.message;
       find.disabled = false;
     }
   });
@@ -413,7 +593,7 @@ function orderSummary(order) {
   const what = order.items?.length
     ? order.items.map((item) => item.quantity + ' × ' + name(item.product_id)).join(', ')
     : name(order.product_id);
-  return what + ' · ' + money(order.amount) + ' · ' + order.id.slice(0, 8).toUpperCase();
+  return what + ' · ' + money(order.amount);
 }
 
 function openHistory() {
@@ -426,11 +606,11 @@ function openHistory() {
     'Your activity',
     element('h3', '', 'Saved products'),
     saved.childElementCount ? saved : element('p', '', 'Tap the heart on a product to save it.'),
-    element('h3', '', 'Demo orders'),
-    orders.childElementCount ? orders : element('p', '', 'Your completed demo orders appear here.'),
-    button('Refresh recommendations', 'primary', () => {
-      renderShop();
+    element('h3', '', 'Orders'),
+    orders.childElementCount ? orders : element('p', '', 'What you order appears here.'),
+    button('See what we picked for you', 'primary', () => {
       modal.close();
+      showPage('shop');
     }),
   );
 }
@@ -456,6 +636,7 @@ async function renderAccount() {
     card.append(shopImage(productImage(product.id), 'saved-photo'), element('span', '', product.name));
     return card;
   }));
+  const listed = renderAccountOrders();
   if (!accountUser) return;
   const stat = (value, label) => {
     const box = element('div');
@@ -484,9 +665,8 @@ async function renderAccount() {
       return item;
     }));
   }
-  renderAccountOrders();
-  stats.replaceChildren(stat(profile.saved.length, 'Saved'), stat(roomCount, roomCount === 1 ? 'Space' : 'Spaces'), stat(profile.orders.length, profile.orders.length === 1 ? 'Order' : 'Orders'));
-
+  const orderCount = (await listed)?.length ?? '–';
+  stats.replaceChildren(stat(profile.saved.length, 'Saved'), stat(roomCount, roomCount === 1 ? 'Space' : 'Spaces'), stat(orderCount, orderCount === 1 ? 'Order' : 'Orders'));
 }
 
 get('edit-account-name').addEventListener('click', () => {
@@ -499,23 +679,33 @@ get('edit-account-name').addEventListener('click', () => {
   input.required = true;
   input.value = localStorage.getItem('customize-account-name') || '';
   label.htmlFor = input.id;
-  form.append(label, input, element('button', 'primary', 'Save name'));
-  form.addEventListener('submit', (event) => {
+  const save = element('button', 'primary', 'Save name');
+  const feedback = element('p');
+  feedback.setAttribute('role', 'status');
+  form.append(label, input, save, feedback);
+  form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const name = input.value.trim();
-    if (!name) return input.focus();
-    localStorage.setItem('customize-account-name', name);
-    renderAccountName();
-    modal.close();
+    if (!input.value.trim()) return input.focus();
+    save.disabled = true;
+    try {
+      accountUser = (await window.customizeApi('auth/me', { name: input.value }, 'PUT')).user;
+      localStorage.setItem('customize-account-name', accountUser.name);
+      renderAccountName();
+      modal.close();
+    } catch (error) {
+      feedback.textContent = error.message;
+      save.disabled = false;
+    }
   });
   dialog('Your name', form);
   input.focus();
 });
 renderAccountName();
 
-/* ---------- sign in (auth.html, admin.html; needs the Rust server) ---------- */
+/* ---------- sign in (auth.html, admin.html) ---------- */
 
 let accountUser = null;
+let shopWhatsApp = null;
 async function renderAuth() {
   const box = get('account-auth');
   const link = (text, href, className) => {
@@ -524,41 +714,33 @@ async function renderAuth() {
     return a;
   };
   try {
-    const response = await fetch('api/auth/me');
-    if (!response.ok) throw new Error();
-    accountUser = (await response.json()).user;
+    ({ user: accountUser, whatsapp: shopWhatsApp } = await window.customizeApi('auth/me'));
   } catch {
     accountUser = null;
   }
+  const contact = get('account-contact');
+  contact.hidden = !shopWhatsApp;
+  if (shopWhatsApp) contact.replaceChildren('Questions? ', window.customizeWhatsApp(shopWhatsApp));
+  // A session can also end by itself or on another device: then this browser forgets the name.
+  if (accountUser) localStorage.setItem('customize-account-name', accountUser.name);
+  else localStorage.removeItem('customize-account-name');
   get('user-page').classList.toggle('is-guest', !accountUser);
   renderAccountName();
   if (currentPage === 'user') renderAccount();
+  if (currentPage === 'shop') renderGreeting();
   if (!accountUser) {
-    // The server forgot the session (logged out elsewhere or expired): go back to this device's activity.
-    if (localStorage.getItem('customize-session') === '1') {
-      localStorage.removeItem('customize-session');
-      location.reload();
-      return;
-    }
-    box.replaceChildren(
-      link('Create an account', 'auth.html?mode=signup', 'account-auth-link primary'),
-    );
+    box.replaceChildren(link('Log in', 'auth.html', 'account-auth-link'), link('Create an account', 'auth.html?mode=signup', 'account-auth-link primary'));
     return;
-  }
-  if (localStorage.getItem('customize-account-name') !== accountUser.name) {
-    localStorage.setItem('customize-account-name', accountUser.name);
-    renderAccountName();
   }
   const text = element('p', 'account-auth-text');
   text.append('Signed in as ', element('strong', '', accountUser.email));
   const out = button('Log out', 'account-auth-link', async () => {
     out.disabled = true;
     try { await fetch('api/auth/logout', { method: 'POST' }); } catch {}
-    localStorage.removeItem('customize-session');
     localStorage.removeItem('customize-account-name');
     location.reload();
   });
-  box.replaceChildren(text, ...(accountUser.role === 'admin' ? [link('Manage shops', 'admin.html', 'account-auth-link primary')] : []), out);
+  box.replaceChildren(text, ...(accountUser.role !== 'shopper' ? [link(accountUser.role === 'admin' ? 'Manage shops' : 'Manage my shop', 'admin.html', 'account-auth-link primary')] : []), out);
 }
 renderAuth();
 
@@ -644,15 +826,19 @@ function shopImage(source, className) {
   return image;
 }
 
+function renderGreeting() {
+  const hour = new Date().getHours();
+  const name = localStorage.getItem('customize-account-name');
+  get('shop-title').textContent = (hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening') + (name ? ', ' + name : '');
+}
+
 function renderShop() {
   if (!profile) return;
   const products = profile.products.filter((product) => {
     if (shopCategory === 'Saved') return isSaved(product.id);
     return shopCategory === 'All' || product.type === shopCategory;
   });
-  const hour = new Date().getHours();
-  const name = localStorage.getItem('customize-account-name');
-  get('shop-title').textContent = (hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening') + (name ? ', ' + name : '');
+  renderGreeting();
   get('shop-sub').textContent = profile.personalized
     ? 'Pieces that suit the spaces you’ve tried'
     : 'Preview plants and flowers in your space before you buy.';
@@ -683,20 +869,18 @@ function productItem(product) {
     element('span', 'shop-meta', product.vessel),
     element('span', 'shop-price', money(product.price)),
   );
+  if (stockNote(product)) card.append(element('span', 'stock-note', stockNote(product)));
   item.append(card, heartButton(product), button('Try in space', 'try-in-room', () => openRoom(currentScene(), product)));
   return item;
 }
 
 function openProduct(product) {
   const actions = element('div', 'sheet-actions');
-  actions.append(
-    button('See it in your space', 'primary', () => openRoom(currentScene(), product)),
-    button('Add to cart', 'quiet', () => {
-      addToCart(product);
-    }),
-  );
+  const add = button(product.stock === 0 ? 'Sold out' : 'Add to cart', 'quiet', () => addToCart(product));
+  add.disabled = product.stock === 0;
+  actions.append(button('See it in your space', 'primary', () => openRoom(currentScene(), product)), add);
   const facts = element('ul', 'product-facts');
-  for (const fact of [product.vessel, product.size, product.light]) {
+  for (const fact of [product.vessel, product.size, product.light, product.shop && 'Sold by ' + product.shop].filter(Boolean)) {
     facts.append(element('li', '', fact));
   }
   const hero = element('div', 'detail-hero');
@@ -706,7 +890,7 @@ function openProduct(product) {
     .filter((other) => other.id !== product.id && other.tags.some((tag) => product.tags.includes(tag)))
     .slice(0, 3);
   details.append(element('h1', '', product.name), element('strong', 'shop-price', money(product.price)),
-    element('p', 'product-description', product.description), facts);
+    ...(stockNote(product) ? [element('p', 'stock-note', stockNote(product))] : []), element('p', 'product-description', product.description), facts);
   if (related.length) {
     const head = element('div', 'row-head');
     head.append(element('b', '', 'Goes well with'), element('span', '', 'Similar style'));
@@ -734,49 +918,70 @@ function updateCartCount() {
   get('account-cart').textContent = count ? 'View cart · ' + count + (count === 1 ? ' item' : ' items') : 'View cart · Empty';
 }
 
-function changeQuantity(product, delta) {
-  const quantity = (shoppingCart.get(product.id) || 0) + delta;
-  if (quantity > 0) shoppingCart.set(product.id, quantity);
-  else shoppingCart.delete(product.id);
+function setQuantity(id, quantity) {
+  if (quantity > 0) shoppingCart.set(id, quantity);
+  else shoppingCart.delete(id);
   localStorage.setItem('customize-cart', JSON.stringify(Object.fromEntries(shoppingCart)));
   updateCartCount();
   if (!get('cart-page').hidden) renderCart();
 }
 
+// Puts up to `count` pieces into the cart and says how many there was room for.
+function putInCart(product, count = 1) {
+  const now = shoppingCart.get(product.id) || 0;
+  const added = Math.max(0, Math.min(count, mostOf(product) - now));
+  if (added) setQuantity(product.id, now + added);
+  return added;
+}
+
+function cartFull(product) {
+  if (product.stock === 0) return product.name + ' is sold out.';
+  return product.stock === undefined ? 'You can order up to 99 of one product.'
+    : 'Only ' + product.stock + ' left of ' + product.name + (product.stock === 1 ? ', and it is' : ', and they are') + ' in your cart.';
+}
+
 function addToCart(product) {
-  changeQuantity(product, 1);
-  announce(product.name + ' added to cart.');
+  const added = putInCart(product);
+  announce(added ? product.name + ' added to cart.' : cartFull(product));
+  return added > 0;
+}
+
+// The cart is remembered on this device. What was taken out of the catalog since then goes.
+let cartShrank = false;
+function dropUnknown() {
+  const gone = [...shoppingCart.keys()].filter((id) => !productById(id));
+  for (const id of gone) setQuantity(id, 0);
+  if (gone.length) cartShrank = true;
 }
 
 function renderCart() {
   const rows = [];
   let total = 0;
-  for (const { product, quantity } of cartLines()) {
+  if (cartShrank) rows.push(element('p', 'empty-state', 'Something in your cart is no longer for sale, so it was taken out.'));
+  cartShrank = false;
+  const lines = cartLines();
+  for (const { product, quantity } of lines) {
     total += product.price * quantity;
     const row = element('article', 'cart-line');
     const details = element('div', 'cart-details');
     const controls = element('div', 'cart-controls');
-    const decrease = button('−', 'quiet', () => changeQuantity(product, -1));
+    const decrease = button('−', 'quiet', () => setQuantity(product.id, quantity - 1));
     decrease.setAttribute('aria-label', 'Remove one ' + product.name);
-    const increase = button('+', 'quiet', () => changeQuantity(product, 1));
+    const increase = button('+', 'quiet', () => setQuantity(product.id, quantity + 1));
     increase.setAttribute('aria-label', 'Add one ' + product.name);
+    increase.disabled = quantity >= mostOf(product);
     controls.append(decrease, element('span', '', String(quantity)), increase);
     details.append(element('h2', '', product.name), element('span', 'shop-price', money(product.price * quantity)));
     if (cartRooms[product.id]) details.append(element('span', 'cart-note', 'Placed in ' + cartRooms[product.id]));
+    if (stockNote(product)) details.append(element('span', 'cart-note stock-note', stockNote(product)));
     details.append(controls);
     row.append(shopImage(productImage(product.id), 'cart-photo'), details);
     rows.push(row);
   }
-  if (rows.length) {
+  if (lines.length) {
     const summary = element('div', 'cart-summary');
-    const line = (label, value, className) => {
-      const item = element('div', className);
-      item.append(element('span', '', label), element('span', '', value));
-      return item;
-    };
-    summary.append(line('Subtotal', money(total)), line('Delivery', 'Demo'), line('Total', money(total), 'cart-total-line'));
-    rows.push(summary);
-    rows.push(button('Check out · ' + money(total), 'primary cart-checkout', openCheckout));
+    summary.append(priceRow('Products', money(total)), priceRow('Delivery', 'Shown at checkout'));
+    rows.push(summary, button('Check out · ' + money(total), 'primary cart-checkout', openCheckout));
   } else {
     rows.push(element('p', 'empty-state', 'Your cart is empty.'), button('Browse shop', 'primary', () => showPage('shop')));
   }
@@ -1188,19 +1393,30 @@ function updateFilterFade() {
 }
 shopFilters.addEventListener('scroll', updateFilterFade, { passive: true });
 addEventListener('resize', updateFilterFade);
-for (const category of document.querySelectorAll('[data-category]')) {
-  category.addEventListener('click', () => {
-    const chosen = category.dataset.category === 'Saved' && shopCategory === 'Saved' ? 'All' : category.dataset.category;
-    shopCategory = chosen;
-    for (const control of document.querySelectorAll('[data-category]')) {
-      control.setAttribute('aria-pressed', String(control.dataset.category === chosen));
-    }
-    const chip = shopFilters.querySelector('[data-category="' + chosen + '"]');
-    chip?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: reduceMotion.matches ? 'auto' : 'smooth' });
-    renderShop();
-  });
+// The categories that have products: the usual ones first, then those a shop came up with.
+const usualCategories = ['Plants', 'Flowers', 'Vases', 'Planters', 'Stands', 'Hanging', 'Dried', 'Room sets'];
+function renderFilters() {
+  const used = [...new Set(profile.products.map((product) => product.type))];
+  const place = (type) => (usualCategories.indexOf(type) + 1) || usualCategories.length + 1;
+  used.sort((a, b) => place(a) - place(b) || a.localeCompare(b));
+  shopFilters.replaceChildren(...['All', ...used].map((type) => {
+    const chip = button(type === 'Dried' ? 'Dried flowers' : type, '', () => chooseCategory(type));
+    chip.dataset.category = type;
+    return chip;
+  }));
+  chooseCategory(shopCategory === 'Saved' || used.includes(shopCategory) ? shopCategory : 'All');
 }
-requestAnimationFrame(updateFilterFade);
+function chooseCategory(category) {
+  shopCategory = category;
+  for (const control of document.querySelectorAll('[data-category]')) {
+    control.setAttribute('aria-pressed', String(control.dataset.category === category));
+  }
+  const chip = [...shopFilters.children].find((control) => control.dataset.category === category);
+  chip?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: reduceMotion.matches ? 'auto' : 'smooth' });
+  renderShop();
+  updateFilterFade();
+}
+document.querySelector('.saved-filter').addEventListener('click', () => chooseCategory(shopCategory === 'Saved' ? 'All' : 'Saved'));
 get('record-room').addEventListener('click', () => openRoomRecorder());
 updateCartCount();
 
@@ -1348,23 +1564,35 @@ get('set-scale').addEventListener('click', () => {
   );
 });
 
+// What stands in this space and is for sale today, with how many of each.
+function placedProducts() {
+  const counts = new Map();
+  for (const point of points) {
+    const product = point.product && productById(point.product.id);
+    if (product) counts.set(product, (counts.get(product) || 0) + 1);
+  }
+  return counts;
+}
+
 function updateRoomCart() {
   const bar = get('room-cart');
-  const placed = points.filter((point) => point.product);
-  bar.hidden = !placed.length;
-  if (bar.hidden) return;
-  const total = placed.reduce((sum, point) => sum + point.product.price, 0);
-  get('room-cart-info').textContent = placed.length + (placed.length === 1 ? ' item · ' : ' items · ') + money(total);
+  let count = 0;
+  let total = 0;
+  for (const [product, pieces] of placedProducts()) {
+    count += pieces;
+    total += product.price * pieces;
+  }
+  bar.hidden = !count;
+  get('room-cart-info').textContent = count + (count === 1 ? ' item · ' : ' items · ') + money(total);
 }
 
 get('room-cart-add').addEventListener('click', () => {
-  const counts = new Map();
-  for (const point of points) if (point.product) counts.set(point.product, (counts.get(point.product) || 0) + 1);
-  for (const [product, count] of counts) {
-    changeQuantity(product, count);
-    noteCartRoom(product);
+  const missing = [];
+  for (const [product, count] of placedProducts()) {
+    if (putInCart(product, count) < count) missing.push(cartFull(product));
+    if (shoppingCart.has(product.id)) noteCartRoom(product);
   }
-  announce('Added to cart.');
+  announce(missing.join(' ') || 'Added to cart.');
   showPage('cart');
 });
 
@@ -1455,15 +1683,17 @@ function showItemActions(point, nextProduct) {
 }
 
 function openItemSheet(point) {
-  const product = productById(point.product.id) || point.product;
+  const forSale = productById(point.product.id);
+  const product = forSale || point.product;
   const head = element('div', 'sheet-head');
   const info = element('div', 'sheet-info');
   const shownCm = () => Math.round(product.height_cm * (point.size || 1));
-  const sizeNote = element('p', '', money(product.price) + ' · ' + (calibration() ? 'Shown at ' + shownCm() + ' cm tall' : product.size));
+  const price = !forSale ? 'No longer for sale' : [money(product.price), stockNote(product)].filter(Boolean).join(' · ');
+  const sizeNote = element('p', '', price + ' · ' + (calibration() ? 'Shown at ' + shownCm() + ' cm tall' : product.size));
   info.append(element('h2', '', product.name), sizeNote);
   const close = button('×', 'quiet sheet-close', () => itemSheet.close());
   close.setAttribute('aria-label', 'Close');
-  head.append(shopImage(productImage(product.id), 'sheet-photo'), info, heartButton(product, 'heart heart-inline'), close);
+  head.append(shopImage(productImage(product.id, product), 'sheet-photo'), info, ...(forSale ? [heartButton(product, 'heart heart-inline')] : []), close);
 
   const slider = element('input');
   slider.type = 'range';
@@ -1478,7 +1708,7 @@ function openItemSheet(point) {
   slider.addEventListener('input', () => {
     point.size = Number(slider.value) / 100;
     sizeValue.textContent = slider.value + '%';
-    if (calibration()) sizeNote.textContent = money(product.price) + ' · Shown at ' + shownCm() + ' cm tall';
+    if (calibration()) sizeNote.textContent = price + ' · Shown at ' + shownCm() + ' cm tall';
     const image = placement.children[points.indexOf(point)]?.querySelector('.point-product');
     if (image) image.style.height = productHeight(point, product) + 'px';
   });
@@ -1511,10 +1741,10 @@ function openItemSheet(point) {
     }),
   );
   const addCart = button('Add to cart', 'primary', () => {
-    noteCartRoom(product);
-    addToCart(product);
+    if (addToCart(product)) noteCartRoom(product);
     itemSheet.close();
   });
+  addCart.disabled = !forSale || product.stock === 0;
   const tail = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   tail.setAttribute('class', 'sheet-tail');
   tail.setAttribute('viewBox', '0 0 72 34');
@@ -1563,7 +1793,7 @@ itemSheet.addEventListener('click', (event) => {
 itemSheet.addEventListener('close', saveRoomLayout);
 
 function attachMovableProduct(pin, point, product) {
-  const image = shopImage(productImage(product.id), 'point-product');
+  const image = shopImage(productImage(product.id, product), 'point-product');
   image.draggable = false;
   image.style.height = productHeight(point, product) + 'px';
   pin.append(image);
@@ -1576,7 +1806,7 @@ function attachMovableProduct(pin, point, product) {
     pin.style.top = y * 100 + '%';
     image.style.height = productHeight(point, product) + 'px';
   };
-  let draggedAt = 0;
+  let draggedAt = -Infinity;
   // Open the options on click, not pointerup: a touch tap's click would otherwise land on the
   // just-opened sheet's backdrop and close it again.
   image.addEventListener('click', (event) => {
@@ -1763,7 +1993,7 @@ function renderCarousel(direction = 0) {
     ], options);
   }
   get('carousel-name').textContent = product?.name || 'No matching products';
-  get('carousel-price').textContent = product ? money(product.price) : '';
+  get('carousel-price').textContent = product ? [money(product.price), stockNote(product)].filter(Boolean).join(' · ') : '';
   get('carousel-cart').setAttribute('aria-label', product ? 'Add ' + product.name + ' to cart' : 'Add to cart');
   const save = get('carousel-save');
   if (product) { save.dataset.heart = product.id; setHeart(save); } else { delete save.dataset.heart; save.setAttribute('aria-pressed', 'false'); }
@@ -1774,6 +2004,7 @@ function renderCarousel(direction = 0) {
   get('carousel-try').textContent = roomVisit?.replacing ? 'Choose replacement' : 'Try it';
   get('carousel-place').hidden = discovering;
   get('carousel-cart').disabled = get('carousel-place').disabled = get('carousel-try').disabled = save.disabled = !product;
+  if (product?.stock === 0) get('carousel-cart').disabled = true;
   get('carousel-previous').disabled = get('carousel-next').disabled = count < 2;
   get('carousel-feedback').textContent = '';
 }
@@ -1851,8 +2082,7 @@ get('carousel-place').addEventListener('click', () => {
 });
 get('carousel-cart').addEventListener('click', () => {
   const product = carouselProducts[carouselIndex];
-  addToCart(product);
-  get('carousel-feedback').textContent = 'Added to cart.';
+  get('carousel-feedback').textContent = addToCart(product) ? 'Added to cart.' : cartFull(product);
 });
 carousel.addEventListener('close', () => {
   swipeStart = undefined;
@@ -2288,14 +2518,16 @@ async function start() {
   const animationFinished = new Promise((resolve) => setTimeout(resolve, animationTime));
   try {
     [profile] = await Promise.all([request('catalog'), animationFinished]);
+    dropUnknown();
+    renderFilters();
     showPage('shop');
     if (!localStorage.getItem('customize-room-chosen')) introFinished.then(openFirstRun);
     loading.hidden = true;
     get('rooms-page').inert = false;
     document.querySelector('.shop-nav').inert = false;
-  } catch {
+  } catch (error) {
     loading.dataset.state = 'error';
-    message.textContent = 'The catalog could not load.';
+    message.textContent = error.message;
     retry.hidden = false;
   } finally {
     workspace.removeAttribute('aria-busy');

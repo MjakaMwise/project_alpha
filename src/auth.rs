@@ -215,6 +215,14 @@ fn bring_guest_along(app: &App, headers: &HeaderMap, conn: &Transaction, user: &
     }
 }
 
+fn person_name(text: &str) -> Result<String, ApiError> {
+    let name = text.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(error(StatusCode::BAD_REQUEST, "Enter your name (up to 80 characters)."));
+    }
+    Ok(name.into())
+}
+
 #[derive(Deserialize)]
 pub struct Signup {
     name: String,
@@ -223,11 +231,8 @@ pub struct Signup {
 }
 
 pub async fn signup(State(app): State<Arc<App>>, headers: HeaderMap, origin: Origin, Json(body): Json<Signup>) -> Result<impl IntoResponse, ApiError> {
-    let name = body.name.trim().to_string();
+    let name = person_name(&body.name)?;
     let email = body.email.trim().to_lowercase();
-    if name.is_empty() || name.chars().count() > 80 {
-        return Err(error(StatusCode::BAD_REQUEST, "Enter your name (up to 80 characters)."));
-    }
     if !valid_email(&email) {
         return Err(error(StatusCode::BAD_REQUEST, "Enter a valid email address."));
     }
@@ -316,7 +321,22 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<i
 
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let conn = app.conn()?;
-    Ok(Json(json!({ "user": session_user(&conn, &headers)? })))
+    Ok(Json(json!({ "user": session_user(&conn, &headers)?, "whatsapp": app.whatsapp })))
+}
+
+#[derive(Deserialize)]
+pub struct Rename {
+    name: String,
+}
+
+/// Someone changes the name on their own account.
+pub async fn rename(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Rename>) -> Result<Json<Value>, ApiError> {
+    let name = person_name(&body.name)?;
+    let conn = app.conn()?;
+    let mut user = session_user(&conn, &headers)?.ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Please log in."))?;
+    conn.execute("UPDATE users SET name = ?1 WHERE id = ?2", params![name, user.id]).map_err(db_error)?;
+    user.name = name;
+    Ok(Json(json!({ "user": user })))
 }
 
 /* ---------- a new password by link ---------- */

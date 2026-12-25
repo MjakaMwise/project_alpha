@@ -59,6 +59,9 @@
       fail(offline);
     }
   }
+  window.customizeApi('auth/me').then(({ whatsapp }) => {
+    if (whatsapp) $('forgot').append(' ', window.customizeWhatsApp(whatsapp, 'I forgot my password'));
+  }).catch(() => {});
   addEventListener('hashchange', openLink);
   openLink();
 
@@ -76,11 +79,7 @@
       const response = await post(path, data);
       const body = await response.json().catch(() => ({}));
       if (!response.ok) return fail(body.error || 'Something went wrong. Try again.');
-      try {
-        localStorage.setItem('customize-account-name', body.user.name);
-        // While signed in, the shop uses the server so saves and orders follow the account.
-        localStorage.setItem('customize-session', '1');
-      } catch {}
+      try { localStorage.setItem('customize-account-name', body.user.name); } catch {}
       location.href = next;
     } catch {
       fail(offline);

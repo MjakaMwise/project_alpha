@@ -26,23 +26,14 @@
     </div>
   </header>
   <main class="shop-shell">
+    <p id="demo-note" class="demo-note" hidden>Try-out: no shop receives the orders.</p>
     <section id="shop-page" class="shop-page" aria-labelledby="shop-title" hidden>
       <header class="shop-greeting">
         <h1 id="shop-title">Good evening</h1>
         <p id="shop-sub">Preview plants and flowers in your space before you buy.</p>
       </header>
       <div class="shop-filter-bar">
-      <div id="shop-filters" class="shop-filters filters" aria-label="Filter catalog">
-        <button data-category="All" aria-pressed="true">All</button>
-        <button data-category="Plants" aria-pressed="false">Plants</button>
-        <button data-category="Flowers" aria-pressed="false">Flowers</button>
-        <button data-category="Vases" aria-pressed="false">Vases</button>
-        <button data-category="Planters" aria-pressed="false">Planters</button>
-        <button data-category="Stands" aria-pressed="false">Stands</button>
-        <button data-category="Hanging" aria-pressed="false">Hanging</button>
-        <button data-category="Dried" aria-pressed="false">Dried flowers</button>
-        <button data-category="Room sets" aria-pressed="false">Room sets</button>
-      </div>
+      <div id="shop-filters" class="shop-filters filters" aria-label="Filter catalog"></div>
       <button class="saved-filter" data-category="Saved" aria-pressed="false" aria-label="Show saved only" title="Saved">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>
       </button>
@@ -76,17 +67,18 @@
         <div id="account-stats" class="account-stats"></div>
         <div class="row-head"><b>My spaces</b></div>
         <div id="account-rooms" class="account-rooms"></div>
+        </div>
         <div class="row-head account-orders-head"><b>My orders</b><button id="track-order" class="quiet" type="button">Track an order</button></div>
         <div id="account-orders" class="account-orders"></div>
-        </div>
         <h2 class="account-note">Saved</h2>
         <div id="account-saved" class="account-saved"></div>
-        <button id="replay-tour" class="quiet" data-account-only><span>Take the tour</span></button>
+        <button id="replay-tour" class="quiet"><span>Take the tour</span></button>
         <button id="history" class="quiet" data-account-only>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 1 3 6.7M3 12V6m0 6h6m3-5v5l3 2"/></svg>
           <span>Activity</span>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         </button>
+        <p id="account-contact" class="checkout-note" hidden></p>
       </div>
       <footer class="account-credit" data-account-only>by CASINI</footer>
     </section>
