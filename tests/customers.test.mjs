@@ -206,6 +206,16 @@ test('a corrected address after a lost answer is never dropped silently', async 
   assert.deepEqual(await addresses(), ['Another street', 'Test Street, Nairobi']);
 });
 
+test('skipping the walkthrough leaves the cart as it was', async () => {
+  const page = await shop.visit('computer', cart({ tulips: 2 }));
+  await page.evaluate(() => { startWalkthrough(); addToCart(productById('calla')); showPage('cart'); openCheckout(); });
+  await page.locator('#modal[open]').waitFor();
+  await page.click('.wt-skip');
+  assert.equal(await page.evaluate(() => localStorage.getItem('customize-cart')), '{"tulips":2}');
+  assert.equal(await page.locator('#modal[open]').count(), 0);
+  assert.equal(await page.locator('.cart-line').count(), 1);
+});
+
 test('a product that is no longer sold leaves the cart and the total of a space', async () => {
   const { id } = await shop.boss('POST', 'admin/shops/1/products', { name: 'Short Visit', type: 'Plants', price: 900, height_cm: 30, image: 'assets/fern.webp' });
   const point = (product, x) => ({ x, y: 0.6, product: { id: product, name: product, price: 1, image: 'assets/fern.webp' } });

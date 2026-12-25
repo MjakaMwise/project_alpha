@@ -2007,6 +2007,8 @@ function renderCarousel(direction = 0) {
   get('carousel-place').hidden = discovering;
   get('carousel-cart').disabled = get('carousel-place').disabled = get('carousel-try').disabled = save.disabled = !product;
   if (product?.stock === 0) get('carousel-cart').disabled = true;
+  // The walkthrough goes on to the checkout, which a sold-out plant does not reach.
+  if (product?.stock === 0 && wtState.on) get('carousel-try').disabled = true;
   get('carousel-previous').disabled = get('carousel-next').disabled = count < 2;
   get('carousel-feedback').textContent = '';
 }
@@ -2233,6 +2235,12 @@ function endWalkthrough() {
   cancelAnimationFrame(wtState.frame);
   wtState.root?.remove();
   wtState.root = null;
+  // Skipped halfway: the practice plants leave the cart, and a practice checkout closes.
+  setCart(wtState.cart, wtState.cartRooms);
+  if (currentPage === 'cart') {
+    if (modal.open) modal.close();
+    renderCart();
+  }
   try { localStorage.setItem('customize-walkthrough-done', '1'); } catch {}
 }
 
