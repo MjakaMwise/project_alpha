@@ -153,6 +153,19 @@ async fn a_backup_made_while_the_shop_runs_can_be_opened_again() {
 
 /* ---------- PostgreSQL ---------- */
 
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn a_server_without_its_postgres_database_says_so_and_does_not_start() {
+    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let port = other.local_addr().expect("address").port();
+    // Something answers there, but it is no database.
+    std::thread::spawn(move || drop(other.accept()));
+    let settings = Server::settings(&empty_dir("no-postgres"), Some(&format!("postgres://shop:top-secret@127.0.0.1:{port}/shop")));
+    let cause = router(settings).err().expect("no start").to_string();
+    assert!(cause.contains("CUSTOMIZE_DATABASE_URL"), "{cause}");
+    assert!(!cause.contains("top-secret"), "{cause}");
+}
+
 #[tokio::test]
 #[ignore = "needs CUSTOMIZE_TEST_DATABASE_URL"]
 async fn two_servers_share_one_postgres_database() {

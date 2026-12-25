@@ -320,7 +320,8 @@ pub fn adopt(tx: &Transaction, from: &str, to: &str, user_id: Option<i64>) -> ru
 /// Opens the central server database. A configured connection must never fall back to SQLite.
 #[cfg(not(target_os = "android"))]
 pub fn open_postgres(url: &str) -> Result<Database, Box<dyn std::error::Error>> {
-    let db = Database::postgres(url)?;
+    let db = Database::postgres(url)
+        .map_err(|cause| format!("No connection to PostgreSQL: {cause}. Check CUSTOMIZE_DATABASE_URL and that the database is running."))?;
     let mut conn = db.get()?;
     // Tables are installed explicitly with the migrations, never by an application request.
     let ready: i64 = conn.query_row(

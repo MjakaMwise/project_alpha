@@ -393,6 +393,7 @@ mod pg {
                 .enable_all()
                 .build()
                 .map_err(|e| err(sqlx::Error::Io(e)))?;
+            let inside = runtime.enter();
             let pool = PgPoolOptions::new()
                 .max_connections(CONNECTIONS)
                 .acquire_timeout(PATIENCE)
@@ -411,9 +412,12 @@ mod pg {
                         Ok(true)
                     })
                 })
-                .connect_with(options);
-            let pool = wait(runtime.handle(), pool)?.map_err(err)?;
-            Ok(Self { pool, runtime: Some(runtime) })
+                .connect_lazy_with(options);
+            drop(inside);
+            let pool = Self { pool, runtime: Some(runtime) };
+            // A database that cannot be reached shows at the start, not at the first visitor.
+            pool.get()?;
+            Ok(pool)
         }
         pub fn get(&self) -> Result<Lease> {
             let runtime = self.runtime.as_ref().ok_or_else(lost)?.handle().clone();
