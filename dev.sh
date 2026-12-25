@@ -38,7 +38,7 @@ start_web() {
     echo "Port $PORT is already serving something. Stop it or run: PORT=4180 ./dev.sh -w" >&2; exit 1
   fi
   echo "Starting the Rust server on port $PORT..."
-  (cd "$ROOT" && PORT="$PORT" cargo run --quiet) &
+  (cd "$ROOT" && PORT="$PORT" exec cargo run --quiet) &
   server_pid=$!
   for _ in $(seq 1 120); do
     curl -fs "http://localhost:$PORT/" >/dev/null 2>&1 && break
