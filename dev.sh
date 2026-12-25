@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Start Customize for development.
 #   ./dev.sh -w        web: Rust server on http://localhost:4173
-#   ./dev.sh -a        android: build, install and launch on an emulator or phone
+#   ./dev.sh -a        android: build, install and launch on an emulator or phone. The app is a try-out,
+#                      or shows a real shop: CUSTOMIZE_SHOP_URL=https://shop.example.com ./dev.sh -a
 #   ./dev.sh -w -a     both (also written -wa)
 # Environment: PORT (web port, default 4173), ANDROID_SERIAL (pick a device), AVD (emulator name),
 # NO_BROWSER=1 (do not open a browser tab), CUSTOMIZE_ADMIN_EMAIL + CUSTOMIZE_ADMIN_PASSWORD (create the
@@ -14,7 +15,7 @@ PACKAGE="com.casini.customize"
 PREVIEW_PACKAGE="com.casini.customize.preview"
 
 web=0; android=0
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while getopts "wah" opt; do
   case "$opt" in
     w) web=1 ;;
@@ -76,7 +77,7 @@ start_android() {
     "$ADB" wait-for-device
     until [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do sleep 2; done
   fi
-  echo "Building the Android app (this builds the Rust library too)..."
+  echo "Building the Android app${CUSTOMIZE_SHOP_URL:+ for $CUSTOMIZE_SHOP_URL}..."
   (cd "$ROOT/android" && ./gradlew :app:assembleDebug)
   apk="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
   # Both app ids use the same loopback port, so stop the one we are not launching.

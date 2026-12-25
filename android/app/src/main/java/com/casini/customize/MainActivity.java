@@ -13,6 +13,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -30,7 +31,9 @@ import java.io.File;
 import java.io.IOException;
 
 public final class MainActivity extends Activity {
-    private static final String SHOWROOM_URL = "http://localhost:4175/";
+    /** The app is built for a shop (its address stands in BuildConfig), or as a try-out with its own server. */
+    private static final boolean TRY_OUT = BuildConfig.SHOP_URL.isEmpty();
+    private static final String SHOWROOM_URL = (TRY_OUT ? "http://localhost:4175" : BuildConfig.SHOP_URL) + "/";
     private static final int CHOOSE_PHOTO = 1;
 
     private WebView showroom;
@@ -58,13 +61,28 @@ public final class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                return !"http".equals(url.getScheme()) || !"localhost".equals(url.getHost())
-                        || url.getPort() != 4175;
+                if (isShowroom(url)) return false;
+                // A phone number or a WhatsApp link opens in its own app, when the customer taps it.
+                if (request.hasGesture() && java.util.Set.of("https", "tel").contains(String.valueOf(url.getScheme()))) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, url));
+                    } catch (ActivityNotFoundException unavailable) {
+                        android.widget.Toast.makeText(MainActivity.this, "No app here can open this link.",
+                                android.widget.Toast.LENGTH_LONG).show();
+                    }
+                }
+                return true;
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) showConnectionError();
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                // The web server answers, but the shop behind it does not.
+                if (request.isForMainFrame() && response.getStatusCode() >= 500) showConnectionError();
             }
         });
         showroom.setWebChromeClient(new WebChromeClient() {
@@ -96,7 +114,22 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Whether this address belongs to the pages of the app: same scheme, host and port. */
+    private static boolean isShowroom(Uri url) {
+        Uri home = Uri.parse(SHOWROOM_URL);
+        return home.getScheme().equals(url.getScheme()) && home.getHost().equals(url.getHost())
+                && port(home) == port(url);
+    }
+
+    private static int port(Uri url) {
+        return url.getPort() == -1 && "https".equals(url.getScheme()) ? 443 : url.getPort();
+    }
+
     private void startShowroom() {
+        if (!TRY_OUT) {
+            showroom.loadUrl(SHOWROOM_URL);
+            return;
+        }
         LocalServer.start(this).whenComplete((ignored, error) -> runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             if (error != null) {
@@ -106,6 +139,13 @@ public final class MainActivity extends Activity {
                 showroom.loadUrl(SHOWROOM_URL);
             }
         }));
+    }
+
+    /** Keeps the customer logged in, and a guest known, when the phone closes the app. */
+    @Override
+    protected void onPause() {
+        super.onPause();
+        android.webkit.CookieManager.getInstance().flush();
     }
 
     @Override
@@ -124,7 +164,11 @@ public final class MainActivity extends Activity {
         connectionError.setGravity(android.view.Gravity.CENTER);
         connectionError.setBackgroundColor(Color.rgb(17, 18, 16));
         TextView message = new TextView(this);
-        message.setText("Could not start the local showroom. Please try again.");
+        message.setText(TRY_OUT ? "Could not start the local showroom. Please try again."
+                : "Could not reach the shop. Check your internet connection and try again.");
+        message.setTextColor(Color.rgb(245, 242, 232));
+        message.setGravity(android.view.Gravity.CENTER);
+        message.setPadding(48, 48, 48, 48);
         Button retry = new Button(this);
         retry.setText("Try again");
         retry.setOnClickListener(view -> {

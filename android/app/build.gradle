@@ -2,12 +2,23 @@ plugins {
     id 'com.android.application' version '8.13.0'
 }
 
+// The https address of the shop, for example https://shop.example.com. The app then shows that shop.
+// Without it, the app is a try-out: it brings its own server, and no shop receives the orders.
+def shopUrl = (providers.environmentVariable('CUSTOMIZE_SHOP_URL').orNull ?: '').trim().replaceAll('/+$', '')
+if (shopUrl && !(shopUrl ==~ '(?i)https://[a-z0-9.-]+(:[0-9]+)?')) {
+    throw new GradleException("CUSTOMIZE_SHOP_URL must look like https://shop.example.com, without a path. It is: ${shopUrl}")
+}
+// A phone reports the address of a page in small letters.
+shopUrl = shopUrl.toLowerCase(Locale.ROOT)
+
 android {
     namespace 'com.casini.customize'
     compileSdk 36
     ndkVersion '30.0.16248370'
 
-    sourceSets.main {
+    buildFeatures { buildConfig true }
+
+    if (!shopUrl) sourceSets.main {
         jniLibs.srcDir layout.buildDirectory.dir('generated/rustJni')
         assets.srcDir layout.buildDirectory.dir('generated/showroomAssets')
     }
@@ -18,6 +29,7 @@ android {
         targetSdk 35
         versionCode 1
         versionName '0.1.0'
+        buildConfigField 'String', 'SHOP_URL', "\"${shopUrl}\""
     }
 
     compileOptions {
@@ -52,7 +64,7 @@ android {
     }
 }
 
-// Build the native backend from the same Rust sources as the desktop server.
+// For the try-out: build the native backend from the same Rust sources as the desktop server.
 def rustRoot = rootProject.projectDir.parentFile
 def nativeTargets = [
     'arm64-v8a': 'aarch64-linux-android',
@@ -89,7 +101,7 @@ def packageShowroom = tasks.register('packageShowroom', Sync) {
     into layout.buildDirectory.dir('generated/showroomAssets/showroom')
     from(rustRoot) { include 'index.html', 'style.css', 'api.js', 'app.js', 'auth.html', 'auth.js', 'admin.html', 'admin.js', 'pages.css', 'assets/**' }
 }
-tasks.named('preBuild').configure {
+if (!shopUrl) tasks.named('preBuild').configure {
     dependsOn packageRust, packageShowroom
 }
 
