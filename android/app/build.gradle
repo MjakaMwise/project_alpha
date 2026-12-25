@@ -30,19 +30,24 @@ android {
         abortOnError false
     }
 
+    // A release is signed when the environment holds the password of the key; the key and its
+    // password never belong in the repository. See "Android" in README.md.
+    def secret = { name -> providers.environmentVariable(name).orNull }
+    def keystorePassword = secret('CUSTOMIZE_KEYSTORE_PASSWORD')
+
     signingConfigs {
         release {
-            storeFile file('../customize.keystore')
-            storePassword 'customize123'
-            keyAlias 'customize'
-            keyPassword 'customize123'
+            storeFile file(secret('CUSTOMIZE_KEYSTORE') ?: '../customize.keystore')
+            storePassword keystorePassword
+            keyAlias secret('CUSTOMIZE_KEY_ALIAS') ?: 'customize'
+            keyPassword secret('CUSTOMIZE_KEY_PASSWORD') ?: keystorePassword
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.release
+            signingConfig keystorePassword ? signingConfigs.release : null
         }
     }
 }
